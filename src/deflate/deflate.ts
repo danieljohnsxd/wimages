@@ -1,18 +1,27 @@
 import { BitWriter } from "./bits.ts";
 import { codeLengthsFromFreq, makeTable, rleCodeLengths, type HuffmanTable } from "./huffman.ts";
-import { lz77, lz77Config, type Token } from "./lz77.ts";
+import { createLz77Workspace, lz77Block, lz77Config, type Lz77Workspace } from "./lz77.ts";
 import {
   CL_ORDER,
-  distanceSymbol,
+  DIST_BASE,
+  DIST_EXTRA,
+  distCode,
   fixedDistLengths,
   fixedLitLenLengths,
-  lengthSymbol,
+  LEN_EXTRA,
+  LEN_EXTRA_BITS_LUT,
+  LEN_EXTRA_VAL_LUT,
+  LEN_SYM_LUT,
 } from "./tables.ts";
 
 const STORED_MAX = 65535;
 const LITLEN_SYMS = 286;
 const DIST_SYMS = 30;
 const EOB = 256;
+const BLOCK = 32768;
+
+const FIXED_LIT_TABLE = makeTable(fixedLitLenLengths());
+const FIXED_DIST_TABLE = makeTable(fixedDistLengths());
 
 function trimTrailingZeros(lengths: Uint8Array, minKeep: number): Uint8Array {
   let n = lengths.length;
@@ -53,62 +62,103 @@ function writeSymbol(w: BitWriter, table: HuffmanTable, sym: number): void {
 
 function writeTokens(
   w: BitWriter,
-  tokens: readonly Token[],
+  lits: Uint16Array,
+  dists: Uint16Array,
+  count: number,
   lit: HuffmanTable,
   dist: HuffmanTable,
 ): void {
-  for (const token of tokens) {
-    if (token.kind === "lit") {
-      writeSymbol(w, lit, token.value);
+  const litCodes = lit.codes;
+  const litLens = lit.lengths;
+  const distCodes = dist.codes;
+  const distLens = dist.lengths;
+
+  for (let i = 0; i < count; i++) {
+    const d = dists[i] ?? 0;
+    const v = lits[i] ?? 0;
+    if (d === 0) {
+      const len = litLens[v] ?? 0;
+      if (len === 0) {
+        throw new Error("deflate: missing Huffman code");
+      }
+      w.writeBits(litCodes[v] ?? 0, len);
       continue;
     }
-    const ls = lengthSymbol(token.length);
-    writeSymbol(w, lit, ls.sym);
-    if (ls.extraBits > 0) {
-      w.writeBits(ls.extra, ls.extraBits);
+    const lsym = LEN_SYM_LUT[v] ?? 257;
+    const llen = litLens[lsym] ?? 0;
+    if (llen === 0) {
+      throw new Error("deflate: missing Huffman code");
     }
-    const ds = distanceSymbol(token.distance);
-    writeSymbol(w, dist, ds.sym);
-    if (ds.extraBits > 0) {
-      w.writeBits(ds.extra, ds.extraBits);
+    w.writeBits(litCodes[lsym] ?? 0, llen);
+    const lextraBits = LEN_EXTRA_BITS_LUT[v] ?? 0;
+    if (lextraBits > 0) {
+      w.writeBits(LEN_EXTRA_VAL_LUT[v] ?? 0, lextraBits);
+    }
+    const dsym = distCode(d);
+    const dlen = distLens[dsym] ?? 0;
+    if (dlen === 0) {
+      throw new Error("deflate: missing Huffman code");
+    }
+    w.writeBits(distCodes[dsym] ?? 0, dlen);
+    const dextraBits = DIST_EXTRA[dsym] ?? 0;
+    if (dextraBits > 0) {
+      w.writeBits(d - (DIST_BASE[dsym] ?? 1), dextraBits);
     }
   }
   writeSymbol(w, lit, EOB);
 }
 
-function tokenBits(tokens: readonly Token[], lit: HuffmanTable, dist: HuffmanTable): number {
-  let bits = lit.lengths[EOB] ?? 0;
-  for (const token of tokens) {
-    if (token.kind === "lit") {
-      bits += lit.lengths[token.value] ?? 0;
-      continue;
+/** O(316) exact bit count from symbol frequency histograms (no token pass). */
+function bitsFromFreqs(
+  litFreq: Uint32Array,
+  distFreq: Uint32Array,
+  litLens: Uint8Array,
+  distLens: Uint8Array,
+): number {
+  let bits = 0;
+  for (let s = 0; s <= EOB; s++) {
+    const f = litFreq[s] ?? 0;
+    if (f > 0) {
+      bits += f * (litLens[s] ?? 0);
     }
-    const ls = lengthSymbol(token.length);
-    const ds = distanceSymbol(token.distance);
-    bits += (lit.lengths[ls.sym] ?? 0) + ls.extraBits;
-    bits += (dist.lengths[ds.sym] ?? 0) + ds.extraBits;
+  }
+  for (let s = 257; s < LITLEN_SYMS; s++) {
+    const f = litFreq[s] ?? 0;
+    if (f > 0) {
+      bits += f * ((litLens[s] ?? 0) + (LEN_EXTRA[s - 257] ?? 0));
+    }
+  }
+  for (let d = 0; d < DIST_SYMS; d++) {
+    const f = distFreq[d] ?? 0;
+    if (f > 0) {
+      bits += f * ((distLens[d] ?? 0) + (DIST_EXTRA[d] ?? 0));
+    }
   }
   return bits;
 }
 
-function countFreqs(tokens: readonly Token[]): {
-  readonly lit: Uint32Array;
-  readonly dist: Uint32Array;
-} {
-  const lit = new Uint32Array(LITLEN_SYMS);
-  const dist = new Uint32Array(DIST_SYMS);
-  lit[EOB] = 1;
-  for (const token of tokens) {
-    if (token.kind === "lit") {
-      lit[token.value] = (lit[token.value] ?? 0) + 1;
+function countFreqs(
+  lits: Uint16Array,
+  dists: Uint16Array,
+  count: number,
+  litFreq: Uint32Array,
+  distFreq: Uint32Array,
+): void {
+  litFreq.fill(0);
+  distFreq.fill(0);
+  litFreq[EOB] = 1;
+  for (let i = 0; i < count; i++) {
+    const d = dists[i] ?? 0;
+    const v = lits[i] ?? 0;
+    if (d === 0) {
+      litFreq[v] = (litFreq[v] ?? 0) + 1;
     } else {
-      const ls = lengthSymbol(token.length);
-      const ds = distanceSymbol(token.distance);
-      lit[ls.sym] = (lit[ls.sym] ?? 0) + 1;
-      dist[ds.sym] = (dist[ds.sym] ?? 0) + 1;
+      const lsym = LEN_SYM_LUT[v] ?? 257;
+      const dsym = distCode(d);
+      litFreq[lsym] = (litFreq[lsym] ?? 0) + 1;
+      distFreq[dsym] = (distFreq[dsym] ?? 0) + 1;
     }
   }
-  return { lit, dist };
 }
 
 function writeDynamicHeader(
@@ -246,23 +296,23 @@ function writeStored(w: BitWriter, data: Uint8Array, final: boolean): void {
 function writeCompressedBlock(
   w: BitWriter,
   data: Uint8Array,
-  tokens: readonly Token[],
+  ws: Lz77Workspace,
+  count: number,
+  litFreq: Uint32Array,
+  distFreq: Uint32Array,
   final: boolean,
 ): void {
-  const freqs = countFreqs(tokens);
-  const dynLitLen = codeLengthsFromFreq(freqs.lit, 15);
-  const dynDist = codeLengthsFromFreq(freqs.dist, 15);
+  countFreqs(ws.lits, ws.dists, count, litFreq, distFreq);
+  const dynLitLen = codeLengthsFromFreq(litFreq, 15);
+  const dynDist = codeLengthsFromFreq(distFreq, 15);
   ensureDistanceCode(dynDist);
 
-  const dynLitTable = makeTable(dynLitLen);
-  const dynDistTable = makeTable(dynDist);
   const dynBits =
-    3 + dynamicHeaderBits(dynLitLen, dynDist) + tokenBits(tokens, dynLitTable, dynDistTable);
-
-  const fixLit = makeTable(fixedLitLenLengths());
-  const fixDist = makeTable(fixedDistLengths());
-  const fixBits = 3 + tokenBits(tokens, fixLit, fixDist);
-
+    3 +
+    dynamicHeaderBits(dynLitLen, dynDist) +
+    bitsFromFreqs(litFreq, distFreq, dynLitLen, dynDist);
+  const fixBits =
+    3 + bitsFromFreqs(litFreq, distFreq, FIXED_LIT_TABLE.lengths, FIXED_DIST_TABLE.lengths);
   const storedBits = 3 + 32 + data.length * 8 + 7;
 
   if (storedBits <= dynBits && storedBits <= fixBits) {
@@ -273,17 +323,15 @@ function writeCompressedBlock(
   if (fixBits <= dynBits) {
     w.writeBits(final ? 1 : 0, 1);
     w.writeBits(1, 2);
-    writeTokens(w, tokens, fixLit, fixDist);
+    writeTokens(w, ws.lits, ws.dists, count, FIXED_LIT_TABLE, FIXED_DIST_TABLE);
     return;
   }
 
   w.writeBits(final ? 1 : 0, 1);
   w.writeBits(2, 2);
   const tables = writeDynamicHeader(w, dynLitLen, dynDist);
-  writeTokens(w, tokens, tables.lit, tables.dist);
+  writeTokens(w, ws.lits, ws.dists, count, tables.lit, tables.dist);
 }
-
-const BLOCK = 32768;
 
 /** Raw deflate (no zlib wrapper). */
 export function deflateRaw(data: Uint8Array, level: number): Uint8Array {
@@ -299,12 +347,16 @@ export function deflateRaw(data: Uint8Array, level: number): Uint8Array {
     return w.finish();
   }
 
+  const ws = createLz77Workspace(BLOCK);
+  const litFreq = new Uint32Array(LITLEN_SYMS);
+  const distFreq = new Uint32Array(DIST_SYMS);
+
   let offset = 0;
   while (offset < data.length) {
     const end = offset + BLOCK < data.length ? offset + BLOCK : data.length;
     const slice = data.subarray(offset, end);
-    const tokens = lz77(slice, config);
-    writeCompressedBlock(w, slice, tokens, end === data.length);
+    const count = lz77Block(slice, config, ws);
+    writeCompressedBlock(w, slice, ws, count, litFreq, distFreq, end === data.length);
     offset = end;
   }
   return w.finish();

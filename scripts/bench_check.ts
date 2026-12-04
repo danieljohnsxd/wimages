@@ -1,16 +1,17 @@
 /**
- * Perf regression guards for the product verbs, kept out of `pnpm test` (no
- * timing assertions there). Thresholds are generous — several times the
- * current numbers and far below the regressions they guard against — so a busy
- * machine does not flake them; a real regression blows straight through.
+ * Perf + memory regression guards for the product verbs, kept out of `pnpm test`
+ * (no timing or RSS assertions there). Thresholds are generous — several times
+ * the current numbers and far below the regressions they guard against — so a
+ * busy cloud VM does not flake them; a real regression blows straight through.
  *
  * ```
  *   pnpm bench:check
  * ```
  *
- * Inputs are deterministic noise: the worst case for the size ladders, since
- * nothing compresses and every rung is visited.
+ * Inputs are deterministic noise (worst case for the size ladders) plus the
+ * isolated 21 MP streaming memory checks (`scripts/bench_mem.ts --check`).
  */
+import { spawnSync } from "node:child_process";
 import { encodeGif, encodePng, shrinkImage } from "../dist/index.js";
 
 type Check = { readonly name: string; readonly limitMs: number; readonly run: () => unknown };
@@ -42,7 +43,7 @@ const gif = encodeGif(frames, { loop: 0 });
 
 const checks: Check[] = [
   {
-    // Before the fast-probe PNG ladder + quantizer fixes, 2048² of the same took 104 s.
+    // Before the fast-probe PNG ladder + quantizer + flat-LZ77 fixes, 2048² took 104 s.
     name: "shrinkImage 1024² RGBA noise PNG → 256 KiB PNG",
     limitMs: 10_000,
     run: () => shrinkImage(rgbaPng, { maxBytes: 256 * 1024 }),
@@ -68,6 +69,15 @@ for (const check of checks) {
     `${ok ? "ok  " : "FAIL"} ${check.name}: ${ms.toFixed(0)} ms (limit ${check.limitMs} ms)`,
   );
 }
+
+// Isolated 21 MP streaming memory guard (Cloudflare Workers 128 MB / Convex 64 MB budgets).
+const mem = spawnSync(process.execPath, ["scripts/bench_mem.ts", "--check"], {
+  stdio: "inherit",
+});
+if (mem.status !== 0) {
+  failed += 1;
+}
+
 if (failed > 0) {
   process.exitCode = 1;
 }

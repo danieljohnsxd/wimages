@@ -72,5 +72,6 @@ Composites onto an RGBA canvas (starts fully transparent). Transparent index **s
 - Interlace: GIF four-pass row interlace (not PNG Adam7).
 - Local + global color tables, per-frame transparent index. NETSCAPE / ANIMEXTS loop.
 - `maxPixels` (default 50 MP) bounds the **total** pixels decoded: the canvas is allocated only at the first image descriptor, and every additional full-canvas frame is counted (`frames × w × h`) before allocation, so a 6 KB file with 250 tiny frames on a 512² canvas throws instead of materializing 250 MB. Frame rectangles must lie inside the logical screen. LZW output is capped at the frame rectangle.
+- `stripGifMetadata` checks global/local color-table and sub-block bounds (matching `decodeGif`) and tolerates `0x00` padding bytes between blocks.
 
 Lossy palette: solids and checkerboards can be exact. Photographs will snap — turn on `dither`.

@@ -4,6 +4,7 @@ import {
   checkJpegBudget,
   parseSofHeader,
   precisionMessage,
+  skipJpegEntropy,
   unsupportedSofMessage,
 } from "./budget.ts";
 import { jpegError, jpegRangeError } from "./error.ts";
@@ -146,6 +147,7 @@ export function readJpegMetadata(bytes: Uint8Array, maxPixels?: number): ImageMe
   let exif: Uint8Array | undefined;
   let xmp: Uint8Array | undefined;
   const iccParts: IccPiece[] = [];
+  let iccInvalid = false;
 
   while (pos + 1 < bytes.length) {
     if (bytes[pos] !== 0xff) {
@@ -192,15 +194,22 @@ export function readJpegMetadata(bytes: Uint8Array, maxPixels?: number): ImageMe
       hasPrefix(payload, ICC_IDENT) &&
       payload.length >= ICC_IDENT.length + 2
     ) {
-      const seq = payload[ICC_IDENT.length] ?? 0;
-      const count = payload[ICC_IDENT.length + 1] ?? 0;
-      iccParts.push({ seq, count, data: payload.subarray(ICC_IDENT.length + 2) });
+      if (!iccInvalid) {
+        if (iccParts.length >= 255) {
+          iccInvalid = true;
+          iccParts.length = 0;
+        } else {
+          const seq = payload[ICC_IDENT.length] ?? 0;
+          const count = payload[ICC_IDENT.length + 1] ?? 0;
+          iccParts.push({ seq, count, data: payload.subarray(ICC_IDENT.length + 2) });
+        }
+      }
     } else if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xcc) {
       handleSof(marker, payload, maxPixels);
     }
   }
 
-  return packMetadata(exif, assembleIcc(iccParts), xmp);
+  return packMetadata(exif, iccInvalid ? undefined : assembleIcc(iccParts), xmp);
 }
 
 function writeIcc(out: ByteWriter, icc: Uint8Array): void {
@@ -291,14 +300,7 @@ export function stripJpegMetadata(bytes: Uint8Array, orientation: number): Uint8
     }
     if (marker === 0xda) {
       // Copy the SOS header plus entropy data up to the next real marker.
-      let i = end;
-      while (i + 1 < bytes.length) {
-        const next = bytes[i + 1] ?? 0;
-        if (bytes[i] === 0xff && next !== 0x00 && !(next >= 0xd0 && next <= 0xd7)) {
-          break;
-        }
-        i += 1;
-      }
+      const i = skipJpegEntropy(bytes, end);
       if (i + 1 >= bytes.length) {
         throw jpegError("truncated entropy stream");
       }

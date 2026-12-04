@@ -1,11 +1,13 @@
 import type { ColorAnalysis } from "./color.ts";
 import { pngRangeError } from "./error.ts";
 
-export type PackedScanlines = {
+export type PackedMeta = {
+  readonly stride: number;
   readonly bytesPerPixel: number;
-  readonly lines: Uint8Array[];
   readonly plte?: Uint8Array;
   readonly trns?: Uint8Array;
+  /** Fill `dst` (length `stride`) with packed row `y`, or return a zero-copy view of `data`. */
+  readonly getRow: (y: number, dst: Uint8Array) => Uint8Array;
 };
 
 function bitsPerPixel(analysis: ColorAnalysis): number {
@@ -35,9 +37,12 @@ function graySample(value: number, bitDepth: 1 | 2 | 4 | 8): number {
   return (value / 17) | 0;
 }
 
-function packMsbFirst(samples: Uint8Array, width: number, bitDepth: 1 | 2 | 4): Uint8Array {
-  const stride = Math.ceil((width * bitDepth) / 8);
-  const out = new Uint8Array(stride);
+function packMsbFirstInto(
+  samples: Uint8Array,
+  width: number,
+  bitDepth: 1 | 2 | 4,
+  out: Uint8Array,
+): void {
   const mask = (1 << bitDepth) - 1;
   let acc = 0;
   let bitsLeft = 8;
@@ -56,7 +61,6 @@ function packMsbFirst(samples: Uint8Array, width: number, bitDepth: 1 | 2 | 4): 
   if (bitsLeft !== 8) {
     out[byteIndex] = acc;
   }
-  return out;
 }
 
 function rgbaKey(r: number, g: number, b: number, a: number): number {
@@ -87,70 +91,96 @@ function buildPaletteChunks(palette: readonly number[]): {
   return { plte, trns: alphas.subarray(0, lastTransparent + 1) };
 }
 
-export function packScanlines(
+/**
+ * Prepare row-streaming scanline packing (no full-image intermediate copy).
+ * Call `getRow(y, scratch)` sequentially for each row `y = 0 .. height - 1`.
+ */
+export function prepareRowPacker(
   data: Uint8Array,
   width: number,
   height: number,
   analysis: ColorAnalysis,
-): PackedScanlines {
+): PackedMeta {
   if (data.length !== width * height * 4) {
     throw pngRangeError("RGBA data length must equal width * height * 4");
   }
 
   const bppBits = bitsPerPixel(analysis);
   const bytesPerPixel = Math.max(1, Math.floor(bppBits / 8));
-  const lines: Uint8Array[] = [];
+  const stride = Math.ceil((width * bppBits) / 8);
 
   if (analysis.kind === "rgba") {
-    for (let y = 0; y < height; y++) {
-      const start = y * width * 4;
-      lines.push(data.subarray(start, start + width * 4));
-    }
-    return { bytesPerPixel, lines };
+    return {
+      stride,
+      bytesPerPixel,
+      getRow(y: number): Uint8Array {
+        const start = y * width * 4;
+        return data.subarray(start, start + width * 4);
+      },
+    };
   }
 
   if (analysis.kind === "rgb") {
-    for (let y = 0; y < height; y++) {
-      const line = new Uint8Array(width * 3);
-      const row = y * width * 4;
-      for (let x = 0; x < width; x++) {
-        const src = row + x * 4;
-        const dst = x * 3;
-        line[dst] = data[src] ?? 0;
-        line[dst + 1] = data[src + 1] ?? 0;
-        line[dst + 2] = data[src + 2] ?? 0;
-      }
-      lines.push(line);
-    }
-    return { bytesPerPixel, lines };
+    return {
+      stride,
+      bytesPerPixel,
+      getRow(y: number, dst: Uint8Array): Uint8Array {
+        const row = y * width * 4;
+        let si = row;
+        let di = 0;
+        for (let x = 0; x < width; x++) {
+          dst[di] = data[si] ?? 0;
+          dst[di + 1] = data[si + 1] ?? 0;
+          dst[di + 2] = data[si + 2] ?? 0;
+          si += 4;
+          di += 3;
+        }
+        return dst;
+      },
+    };
   }
 
   if (analysis.kind === "gray-alpha") {
-    for (let y = 0; y < height; y++) {
-      const line = new Uint8Array(width * 2);
-      const row = y * width * 4;
-      for (let x = 0; x < width; x++) {
-        const src = row + x * 4;
-        const dst = x * 2;
-        line[dst] = data[src] ?? 0;
-        line[dst + 1] = data[src + 3] ?? 0;
-      }
-      lines.push(line);
-    }
-    return { bytesPerPixel, lines };
+    return {
+      stride,
+      bytesPerPixel,
+      getRow(y: number, dst: Uint8Array): Uint8Array {
+        const row = y * width * 4;
+        let si = row;
+        let di = 0;
+        for (let x = 0; x < width; x++) {
+          dst[di] = data[si] ?? 0;
+          dst[di + 1] = data[si + 3] ?? 0;
+          si += 4;
+          di += 2;
+        }
+        return dst;
+      },
+    };
   }
 
   if (analysis.kind === "gray") {
     const depth = analysis.bitDepth;
-    for (let y = 0; y < height; y++) {
-      const samples = new Uint8Array(width);
-      const row = y * width * 4;
-      for (let x = 0; x < width; x++) {
-        samples[x] = graySample(data[row + x * 4] ?? 0, depth);
-      }
-      lines.push(depth === 8 ? samples : packMsbFirst(samples, width, depth));
-    }
-    return { bytesPerPixel, lines };
+    const samples = depth === 8 ? undefined : new Uint8Array(width);
+    return {
+      stride,
+      bytesPerPixel,
+      getRow(y: number, dst: Uint8Array): Uint8Array {
+        const row = y * width * 4;
+        if (depth === 8) {
+          for (let x = 0; x < width; x++) {
+            dst[x] = data[row + (x << 2)] ?? 0;
+          }
+          return dst;
+        }
+        const buf = samples!;
+        for (let x = 0; x < width; x++) {
+          buf[x] = graySample(data[row + (x << 2)] ?? 0, depth);
+        }
+        packMsbFirstInto(buf, width, depth, dst);
+        return dst;
+      },
+    };
   }
 
   const indexOf = new Map<number, number>();
@@ -160,13 +190,15 @@ export function packScanlines(
       indexOf.set(color, i);
     }
   }
-
   const depth = analysis.bitDepth;
-  for (let y = 0; y < height; y++) {
-    const samples = new Uint8Array(width);
+  const samples = depth === 8 ? undefined : new Uint8Array(width);
+  const chunks = buildPaletteChunks(analysis.palette);
+
+  const getRow = (y: number, dst: Uint8Array): Uint8Array => {
     const row = y * width * 4;
+    const target = depth === 8 ? dst : samples!;
     for (let x = 0; x < width; x++) {
-      const src = row + x * 4;
+      const src = row + (x << 2);
       const key = rgbaKey(
         data[src] ?? 0,
         data[src + 1] ?? 0,
@@ -177,14 +209,16 @@ export function packScanlines(
       if (index === undefined) {
         throw pngRangeError("pixel color is not in the palette");
       }
-      samples[x] = index;
+      target[x] = index;
     }
-    lines.push(depth === 8 ? samples : packMsbFirst(samples, width, depth));
-  }
+    if (depth !== 8) {
+      packMsbFirstInto(target, width, depth, dst);
+    }
+    return dst;
+  };
 
-  const chunks = buildPaletteChunks(analysis.palette);
   if (chunks.trns === undefined) {
-    return { bytesPerPixel, lines, plte: chunks.plte };
+    return { stride, bytesPerPixel, plte: chunks.plte, getRow };
   }
-  return { bytesPerPixel, lines, plte: chunks.plte, trns: chunks.trns };
+  return { stride, bytesPerPixel, plte: chunks.plte, trns: chunks.trns, getRow };
 }

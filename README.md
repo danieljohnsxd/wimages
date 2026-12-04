@@ -98,22 +98,23 @@ Output bytes are always freshly produced — never your original — so the resu
 
 ### Codecs
 
-| Function                                                                       | Notes                                                                                                                                                                                                                                   |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `decodeImage(bytes, { maxPixels? })`                                           | Sniffs the format, returns `{ image, format, animated }` — the first frame of an animation, with `animated: true` so you know. `sniffImageFormat(bytes)` is exported separately; WebP / HEIC / AVIF / BMP / TIFF are named in the error |
-| `resize(image, { maxSide } \| { width, height })`                              | Separable Lanczos3 (or `filter: "box"`), premultiplied alpha, returns the same object when nothing changes. `upscale: false` by default                                                                                                 |
-| `encodePng(image, { effort?, colorType?, maxColors? })`                        | `colorType` `"auto"` picks the smallest exact representation (gray content goes to gray, never to an indexed image with a PLTE it doesn't need); `maxColors` 2–256 is lossy median-cut                                                  |
-| `decodePng(bytes, { maxPixels?, orientation? })`                               | All color types and depths, Adam7, `tRNS`; 16-bit → 8-bit; first frame of an APNG; `eXIf` orientation applied like JPEG. libpng-style leniency: ancillary CRC errors skipped, bytes after `IEND` ignored, critical failures throw       |
-| `encodeJpeg(image, { quality?, chroma?, progressive?, background? })`          | Baseline or progressive (libjpeg-turbo scan script), 4:2:0 / 4:2:2 / 4:4:4, alpha composited onto `background` (white)                                                                                                                  |
-| `decodeJpeg(bytes, { maxPixels?, orientation?, upsample? })`                   | Baseline + progressive, restart markers, 1/3/4 components (CMYK/YCCK via APP14), EXIF `orientation: "apply"` (default) \| `"ignore"`, `upsample: "fancy"` (libjpeg triangle filter, default) \| `"nearest"`                             |
-| `encodeGif(image \| frames, { maxColors?, loop?, palette?, dither? })`         | `palette: "local"` (per-frame tables when needed, default) \| `"global"`; per-frame `delay` (ms, rounded to 10 ms) / `disposal`; `loop` omitted = play once, `0` = forever, `n` = n times                                               |
-| `decodeGif(bytes, { maxPixels? })`                                             | GIF87a/89a, local + global tables, disposal 1–3, interlace, per-frame transparency → `{ width, height, frames, delays, loop }`; `delays` in ms (same unit as APNG; a file's 0 stays 0 — browsers show it as 100 ms)                     |
-| `quantizeToPalette(data, width, height, n)`                                    | The median-cut used by `maxColors`                                                                                                                                                                                                      |
-| `encodeApng(frames, { loop?, effort? })` / `decodeApng(bytes, { maxPixels? })` | APNG with the same frame planner as GIF (dirty rectangles, dispose/blend chosen per frame); decode composites like a browser → `{ width, height, frames, delays, loop }`. `isAnimatedPng(bytes)` checks for `acTL` without decoding     |
-| `transcodeJpeg(bytes, { progressive?, metadata?, maxPixels? })`                | Lossless JPEG rewrite (`jpegtran -optimize [-progressive] -copy none`); what `optimizeImage` uses                                                                                                                                       |
-| `optimizeGif(bytes, { maxPixels? })`                                           | Lossless GIF frame re-plan → `{ bytes, changed }`; what `optimizeImage` uses (without its metadata stripping)                                                                                                                           |
-| `readImageMetadata(bytes, { maxPixels? })`                                     | `{ exif?, icc?, xmp? }` raw payloads from PNG / JPEG; `exifOrientation(exif)` and `withExifOrientation(exif, n)` read and rewrite the orientation tag                                                                                   |
-| `fitSize(w, h, maxSide)`, `createPixelBuffer(w, h)`, `DEFAULT_MAX_PIXELS`      | The size math `resize` uses, a zeroed RGBA buffer, and the default decode budget (50,331,648)                                                                                                                                           |
+| Function                                                                       | Notes                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `probeImage(bytes, { maxPixels? })`                                            | Header-only inspection with zero pixel decode → `{ format, width, height, animated, orientation }` (display/upright dimensions, EXIF/eXIf orientation applied); enforces `maxPixels` and names unsupported formats (WebP, HEIC, AVIF, BMP, TIFF)                                                                            |
+| `decodeImage(bytes, { maxPixels? })`                                           | Sniffs the format, returns `{ image, format, animated }` — the first frame of an animation, with `animated: true` so you know. `sniffImageFormat(bytes)` is exported separately; WebP / HEIC / AVIF / BMP / TIFF are named in the error                                                                                     |
+| `resize(image, { maxSide } \| { width, height })`                              | Separable Lanczos3 (or `filter: "box"`), premultiplied alpha, returns the same object when nothing changes. `upscale: false` by default                                                                                                                                                                                     |
+| `encodePng(image, { effort?, colorType?, maxColors? })`                        | `colorType` `"auto"` picks the smallest exact representation (gray content goes to gray, never to an indexed image with a PLTE it doesn't need); `maxColors` 2–256 is lossy median-cut                                                                                                                                      |
+| `decodePng(bytes, { maxPixels?, orientation? })`                               | All color types and depths, Adam7, `tRNS`; 16-bit → 8-bit; first frame of an APNG; `eXIf` orientation applied like JPEG. libpng-style leniency: ancillary CRC errors skipped, bytes after `IEND` ignored, critical failures throw                                                                                           |
+| `encodeJpeg(image, { quality?, chroma?, progressive?, background? })`          | Baseline or progressive (libjpeg-turbo scan script), 4:2:0 / 4:2:2 / 4:4:4, alpha composited onto `background` (white)                                                                                                                                                                                                      |
+| `decodeJpeg(bytes, { maxPixels?, orientation?, upsample?, scale? })`           | Baseline + progressive, restart markers, 1/3/4 components (CMYK/YCCK via APP14), EXIF `orientation: "apply"` (default) \| `"ignore"`, `upsample: "fancy"` (libjpeg triangle filter, default) \| `"nearest"`, `scale: "1/1"` (default) \| `"1/2"` \| `"1/4"` \| `"1/8"` (DCT-domain shrink-on-load, matching `djpeg -scale`) |
+| `encodeGif(image \| frames, { maxColors?, loop?, palette?, dither? })`         | `palette: "local"` (per-frame tables when needed, default) \| `"global"`; per-frame `delay` (ms, rounded to 10 ms) / `disposal`; `loop` omitted = play once, `0` = forever, `n` = n times                                                                                                                                   |
+| `decodeGif(bytes, { maxPixels? })`                                             | GIF87a/89a, local + global tables, disposal 1–3, interlace, per-frame transparency → `{ width, height, frames, delays, loop }`; `delays` in ms (same unit as APNG; a file's 0 stays 0 — browsers show it as 100 ms)                                                                                                         |
+| `quantizeToPalette(data, width, height, n)`                                    | The median-cut used by `maxColors`                                                                                                                                                                                                                                                                                          |
+| `encodeApng(frames, { loop?, effort? })` / `decodeApng(bytes, { maxPixels? })` | APNG with the same frame planner as GIF (dirty rectangles, dispose/blend chosen per frame); decode composites like a browser → `{ width, height, frames, delays, loop }`. `isAnimatedPng(bytes)` checks for `acTL` without decoding                                                                                         |
+| `transcodeJpeg(bytes, { progressive?, metadata?, maxPixels? })`                | Lossless JPEG rewrite (`jpegtran -optimize [-progressive] -copy none`); what `optimizeImage` uses                                                                                                                                                                                                                           |
+| `optimizeGif(bytes, { maxPixels? })`                                           | Lossless GIF frame re-plan → `{ bytes, changed }`; what `optimizeImage` uses (without its metadata stripping)                                                                                                                                                                                                               |
+| `readImageMetadata(bytes, { maxPixels? })`                                     | `{ exif?, icc?, xmp? }` raw payloads from PNG / JPEG; `exifOrientation(exif)` and `withExifOrientation(exif, n)` read and rewrite the orientation tag                                                                                                                                                                       |
+| `fitSize(w, h, maxSide)`, `createPixelBuffer(w, h)`, `DEFAULT_MAX_PIXELS`      | The size math `resize` uses, a zeroed RGBA buffer, and the default decode budget (50,331,648)                                                                                                                                                                                                                               |
 
 Not supported, thrown immediately with a message that names the variant: arithmetic-coded, lossless (SOF3), hierarchical, and 12-bit JPEG; WebP, AVIF, HEIC, BMP, TIFF (iOS converts HEIC to JPEG at a file input that accepts `image/jpeg`).
 
@@ -129,58 +130,68 @@ The root export tree-shakes (`sideEffects: false`), and there are explicit entry
 | `wimages/gif`    | `encodeGif`, `decodeGif`, `optimizeGif`, `quantizeToPalette`      |
 | `wimages/resize` | `resize`, `fitSize`                                               |
 
-Sizes of the full module graph each entry pulls in (minified / gzip): `wimages` ~116 KB / 38 KB, `wimages/png` 45 / 15, `wimages/jpeg` 41 / 14 (no PNG inflater), `wimages/gif` 22 / 8, `wimages/resize` 7 / 2.5.
+Sizes of the full module graph each entry pulls in (minified / gzip): `wimages` ~142 KB / 48 KB, `wimages/png` 55 / 19, `wimages/jpeg` 52 / 17 (no PNG inflater), `wimages/gif` 24 / 9, `wimages/resize` 6.7 / 2.8.
 
 ## Scope and limits — read before adopting
 
-**Synchronous, whole-buffer.** No streaming or incremental API. Each call holds input, output, and working set at once and does not yield — run it in a Worker (Web Worker, `worker_threads`, a Workers/Convex isolate) if a UI thread is nearby.
+**Synchronous, row-streaming internally.** The public API takes and returns `Uint8Array` synchronously (no `ReadableStream` chunking and no yielding — run it in a Worker, `worker_threads`, or a Workers/Convex isolate if a UI thread is nearby). Internally, `shrinkImage`, `decodeJpeg`, `decodePng`, and `resize` stream row-by-row through bounded ring buffers so large photos (21 MP+) resize without materializing a full-resolution RGBA buffer or a full Float32 intermediate.
 
 **Memory** (beyond input + output):
 
-| Operation   | Extra memory                                                                                                                                                      |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| JPEG encode | 2 bytes per sample (Int16 coefficients) + MCU scratch                                                                                                             |
-| JPEG decode | 1 byte per component sample; progressive adds 2 bytes per sample until the last scan                                                                              |
-| PNG encode  | filtered scanlines (1 × input) + LZ77 hash chains + growing output — ~3 × input at `"strong"`                                                                     |
-| PNG decode  | inflated scanlines (≈ 1 × output for 8-bit RGBA, unfiltered in place); peak ≈ 2 × the RGBA output (8192 × 6144: 463 MB max RSS for a 201 MB image, Node included) |
-| resize      | one `Float32` intermediate of the intermediate size (dstW × srcH)                                                                                                 |
-| GIF / APNG  | one full-canvas RGBA frame per output frame (`frames × width × height × 4`) + one index plane                                                                     |
+| Operation                      | Extra memory                                                                                                                                        |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shrinkImage` (baseline JPEG)  | 2-MCU-row ring strip (~270 KB) + resize ring buffer (~0.6 MB) + resized RGBA (~11 MB at 2048 px) — **~26 MB extra RSS at 2048 px, ~9 MB at 192 px** |
+| `shrinkImage` (progressive)    | `Int16` coefficients (2 B/sample, ~63 MB at 21 MP 4:2:0) + 2-MCU-row IDCT strip + resized RGBA — **~87 MB at 2048 px, ~9 MB at 192 px (DC-only)**   |
+| `shrinkImage` (sequential PNG) | 64 KB inflate window + 2 scanline rows (~45 KB) + resize ring buffer (~0.6 MB) + resized RGBA (~11 MB) — **~41 MB extra RSS on a 21 MP PNG**        |
+| JPEG encode                    | 2 bytes per sample (`Int16` coefficients) + MCU scratch                                                                                             |
+| JPEG decode                    | baseline: 2-MCU-row ring strip (~270 KB) directly into RGBA; progressive: `Int16` coefficients (2 B/sample) streamed through the same strip         |
+| PNG encode                     | row-streamed packing into filtered scanlines (1 × packed) + 256 KB reusable LZ77 workspace + growing output                                         |
+| PNG decode                     | sequential: 64 KB sliding-window inflate + 2 scanline rows (~130 KB) directly into RGBA; Adam7: inflated scanlines (≈ 1 × output)                   |
+| `resize`                       | bounded ring buffer of `vert.maxCount` Float32 rows (~0.5 MB for 12–21 MP → 2048 px)                                                                |
+| GIF / APNG                     | one full-canvas RGBA frame per output frame (`frames × width × height × 4`) + one index plane                                                       |
 
-A 12 MP JPEG round-trips inside a 128 MB Cloudflare Worker (48 MB RGBA + ~45 MB working set). A 12 MP PNG encode does not; `shrinkImage` resizes first, which is the right order anyway.
+A 21 MP baseline JPEG or sequential PNG shrinks to 2048 px inside both a **64 MB Convex isolate** and a **128 MB Cloudflare Worker** (verified by `pnpm bench:mem:check`). A 21 MP progressive JPEG fits inside a 128 MB Cloudflare Worker.
 
-**Hostile input.** Every decoder takes `{ maxPixels }` — default 50,331,648 (8192 × 6144; 48–50 MP phone photos such as 8160 × 6120 fit) — and it bounds the _total_ image pixels one call may materialize: every frame of a GIF/APNG counts. For JPEG it is width × height like everywhere else; the coefficient store adds at most 2 bytes per component sample on top (structurally bounded by the MCU-padded grid). It is checked before anything sized by a header is allocated, so a 23-byte JPEG header or a 6 KB GIF with 250 tiny frames on a 512² canvas throws instead of reserving hundreds of MB. A JPEG with more than 100 scans throws (libjpeg-turbo's fuzzing limit), and a scan whose entropy data runs out stops there instead of walking the whole image. PNG inflate is capped at the exact scanline size (also `iCCP`/`iTXt`), GIF LZW at the frame rectangle. `shrinkImage` honors a `maxPixels` above the default all the way through the resize. On a 128 MB isolate (Cloudflare Workers) pass `maxPixels: 16_000_000` or so; RGBA at 50 MP is 200 MB.
+**Hostile input.** Every decoder (and `probeImage`) takes `{ maxPixels }` — default 50,331,648 (8192 × 6144; 48–50 MP phone photos such as 8160 × 6120 fit) — and it bounds the _total_ image pixels one call may materialize: every frame of a GIF/APNG counts. For JPEG it is width × height like everywhere else; the coefficient store adds at most 2 bytes per component sample on top (structurally bounded by the MCU-padded grid). It is checked immediately on the header (`IHDR` before CRC-checking `IDAT`/`fdAT`, JPEG `SOF` before any scan, GIF screen/frame descriptors before canvas allocation), so a 23-byte JPEG header, a 65535² PNG `IHDR`, or a 6 KB GIF with 250 tiny frames on a 512² canvas throws instead of reserving hundreds of MB. A JPEG with more than 100 scans, duplicate SOF/SOS component IDs, or invalid DHT/spectral headers throws, APP2 ICC chunks are capped at 255, and a scan whose entropy data runs out stops there instead of walking the whole image. PNG inflate is capped at the exact scanline size (`iCCP` at 4 MiB, `iTXt` at 16 MiB) with strict RFC 1951 Huffman validation, RFC 2083 bit-depth checks, and bounded APNG `fcTL` counts; GIF LZW is capped at the frame rectangle. `shrinkImage` honors a `maxPixels` above the default all the way through the resize. Because `shrinkImage` streams baseline JPEG and sequential PNG straight into the resized buffer, 21 MP+ uploads fit a 128 MB Worker with default `maxPixels`; lower `maxPixels` (e.g. `16_000_000`) when calling raw `decodeImage` / `decodeJpeg` / `decodePng` or accepting large multi-frame animations or progressive JPEGs in tight isolates.
 
-**Throughput.** Pure JS, single-threaded, roughly 5–10× slower than libvips/sharp. `pnpm build && node --expose-gc scripts/bench.ts` on a synthetic 4000×3000 photo, Node 24, Apple Silicon. Ranges are idle → busy machine (min of 3 runs at load average 12); budget for the high end.
+**Throughput.** Pure JS, single-threaded. `pnpm bench` on a synthetic 4000×3000 (12 MP) photo and `pnpm bench:mem` on 5600×3750 (21 MP), Node 24, Apple Silicon (single-process `bench` / isolated subprocess `bench:mem`):
 
-| Operation (12 MP)                    | Time                  | Extra RSS       | Output  |
-| ------------------------------------ | --------------------- | --------------- | ------- |
-| `shrinkImage` (12 MP JPEG → 2048 px) | 1.0–3.1 s             | +17 MB          | 268 KB  |
-| `optimizeImage` (12 MP JPEG)         | 0.25–0.5 s            | +5 MB           | 1.8 MB  |
-| `resize` → 2048 px (Lanczos3)        | 0.33–0.7 s            | +99 MB\*        |         |
-| `encodeJpeg` balanced                | 0.7–1.5 s             | +41 MB          | 1.8 MB  |
-| `encodeJpeg` high (q90 4:4:4)        | 1.3–2.9 s             | +55 MB          | 4.4 MB  |
-| `encodeJpeg` progressive             | 1.3–2.9 s             | ~+40 MB         | 1.7 MB  |
-| `decodeJpeg` baseline / progressive  | 0.6–1.6 s / 0.9–1.7 s | +46 MB / +52 MB |         |
-| `encodePng` fast (default)           | 2.4–5.2 s             | +140 MB         | 13.5 MB |
-| `encodePng` strong                   | 12–27 s               | ~+150 MB        | 11.1 MB |
-| `decodePng`                          | 0.6–1.3 s             | +25 MB          |         |
+| Operation                            | Time              | Isolated extra RSS  | Output  |
+| ------------------------------------ | ----------------- | ------------------- | ------- |
+| `shrinkImage` (21 MP JPEG → 192 px)  | ~81 ms / ~67 ms\* | +9 MB               | 2 KB    |
+| `decodeJpeg` (21 MP, `scale: "1/8"`) | ~71 ms            | +6 MB               | 700×469 |
+| `shrinkImage` (21 MP baseline JPEG)  | ~0.50 s           | +26 MB              | 169 KB  |
+| `shrinkImage` (21 MP progressive)    | ~0.72 s           | +87 MB              | 169 KB  |
+| `shrinkImage` (21 MP sequential PNG) | ~1.28 s           | +41 MB              | 65 KB   |
+| `shrinkImage` (12 MP JPEG → 2048 px) | ~0.65 s           | —                   | 268 KB  |
+| `optimizeImage` (12 MP JPEG)         | ~0.22 s           | —                   | 1.8 MB  |
+| `resize` (12 MP → 2048 px, Lanczos3) | ~0.27 s           | +18 MB\*            |         |
+| `encodeJpeg` balanced (12 MP)        | ~0.39 s           | —                   | 1.8 MB  |
+| `encodeJpeg` high (12 MP, q90 4:4:4) | ~0.70 s           | —                   | 4.4 MB  |
+| `encodeJpeg` progressive (12 MP)     | ~0.99 s           | —                   | 1.7 MB  |
+| `decodeJpeg` baseline / progressive  | ~0.29 s / ~0.46 s | +52 MB\* (baseline) |         |
+| `encodePng` fast (12 MP, default)    | ~0.81 s           | —                   | 13.5 MB |
+| `encodePng` strong (12 MP)           | ~5.2 s            | —                   | 11.1 MB |
+| `decodePng` (12 MP sequential)       | ~0.50 s           | +61 MB\*            |         |
 
-\* RSS deltas are what the OS reports around one call after a forced GC; the 48 MB RGBA input is not included, and negative/low readings mean the allocator reused a previous call's pages. The resize figure is the Float32 intermediate plus the 2048×1536 output.
+\* 21 MP → 192 px is baseline / progressive (automatic 1/8 DCT shrink-on-load; progressive skips AC scans completely). Isolated extra RSS is `peakRss - baselineRss` measured in a fresh child process holding the input (`pnpm bench:mem`), so it includes the output RGBA buffer itself (12 MB for 2048×1536 resize, 47 MB for 12 MP decode). Budget 1.5–2× time on slower cloud vCPUs.
 
 Fine for edge functions, upload paths, and anywhere native binaries are off the table. Not for a hot path doing hundreds of photos per second on one core.
 
 ## Design notes
 
-Decisions and their reasons live in `ledger-<format>.md`: [PNG](ledger-png.md), [JPEG](ledger-jpeg.md), [GIF](ledger-gif.md), [APNG](ledger-apng.md), [image (shrink/resize)](ledger-image.md), and [review](ledger-review.md) — the five-lens review (HN skeptic, hostile input, edge cases, test suite, differential oracle) and what it caught. `AGENTS.md` has the engineering constraints and the API philosophy.
+Decisions and their reasons live in `ledger-<format>.md`: [PNG](ledger-png.md), [JPEG](ledger-jpeg.md), [GIF](ledger-gif.md), [APNG](ledger-apng.md), [image (shrink/resize)](ledger-image.md), and [review](ledger-review.md) — the five-lens review (HN skeptic, hostile input, edge cases, test suite, differential oracle) and what it caught. `AGENTS.md` (imported by `CLAUDE.md`) has the engineering constraints, hill-climbing workflow, and API philosophy.
 
 ## Development
 
 ```bash
-pnpm check   # oxfmt --check + oxlint (type-aware)
-pnpm test    # tsdown build + node --test
-pnpm build   # dist/
-pnpm bench        # README throughput table (node --expose-gc scripts/bench.ts)
-pnpm bench:check  # perf regression guards with generous limits (not part of pnpm test)
+pnpm check           # oxfmt --check + oxlint (type-aware)
+pnpm test            # tsdown build + node --test (pass tests/<file>.ts for one file)
+pnpm build           # dist/
+pnpm bench           # README throughput table (--filter, --runs N, --json, --save, --compare)
+pnpm bench:mem       # isolated subprocess peak RSS at 21 MP & 12 MP
+pnpm bench:mem:check # enforce 21 MP / 12 MP peak memory ceilings
+pnpm bench:check     # perf + 21 MP memory regression guards (not part of pnpm test)
 ```
 
 Node ≥ 24 and pnpm for development (tests run `.ts` directly); the emitted ESM needs Node ≥ 22. Tests import the public API from `dist/` (including each subpath); fixtures (libjpeg-turbo outputs, independently written PNGs, hand-built streams) are embedded, and `node:zlib` is the only external oracle used at test time — every PNG the encoder produces in the suite is inflated by it.

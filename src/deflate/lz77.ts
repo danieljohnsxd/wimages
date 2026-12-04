@@ -1,11 +1,3 @@
-export type LitToken = { readonly kind: "lit"; readonly value: number };
-export type MatchToken = {
-  readonly kind: "match";
-  readonly length: number;
-  readonly distance: number;
-};
-export type Token = LitToken | MatchToken;
-
 const WSIZE = 32768;
 const WMASK = WSIZE - 1;
 const MIN_MATCH = 3;
@@ -20,6 +12,30 @@ export type Lz77Config = {
   readonly lazy: number;
   readonly insertAll: boolean;
 };
+
+/**
+ * Reusable flat typed-array workspace for LZ77 matching across 32 KB blocks.
+ * Eliminates per-token JS object allocations and per-block hash-table churn.
+ *
+ * Encoding in `(lits, dists)` for token `k`:
+ * - `dists[k] === 0`: literal byte `lits[k]` (0..255)
+ * - `dists[k] > 0`:   match of length `lits[k]` (3..258) at distance `dists[k]` (1..32768)
+ */
+export type Lz77Workspace = {
+  readonly head: Int32Array;
+  readonly prev: Int32Array;
+  readonly lits: Uint16Array;
+  readonly dists: Uint16Array;
+};
+
+export function createLz77Workspace(blockSize: number): Lz77Workspace {
+  return {
+    head: new Int32Array(HASH_SIZE),
+    prev: new Int32Array(WSIZE),
+    lits: new Uint16Array(blockSize),
+    dists: new Uint16Array(blockSize),
+  };
+}
 
 export function lz77Config(level: number): Lz77Config {
   switch (level) {
@@ -44,61 +60,66 @@ export function lz77Config(level: number): Lz77Config {
   }
 }
 
-function hash3(data: Uint8Array, i: number): number {
-  const a = data[i] ?? 0;
-  const b = data[i + 1] ?? 0;
-  const c = data[i + 2] ?? 0;
-  return ((a << 10) ^ (b << 5) ^ c) & HASH_MASK;
-}
-
-function matchLen(data: Uint8Array, i: number, j: number, max: number): number {
+/**
+ * Run LZ77 over `data` (length ≤ workspace capacity) into `ws.lits`/`ws.dists`.
+ * Returns the number of tokens emitted.
+ */
+export function lz77Block(data: Uint8Array, config: Lz77Config, ws: Lz77Workspace): number {
   const n = data.length;
-  let len = 0;
-  while (len < max && i + len < n && j + len < n && (data[i + len] ?? 0) === (data[j + len] ?? 0)) {
-    len += 1;
-  }
-  return len;
-}
-
-export function lz77(data: Uint8Array, config: Lz77Config): Token[] {
-  const n = data.length;
-  const tokens: Token[] = [];
   if (n === 0) {
-    return tokens;
+    return 0;
   }
 
-  const head = new Int32Array(HASH_SIZE).fill(-1);
-  const prev = new Int32Array(WSIZE).fill(-1);
+  const { head, prev, lits, dists } = ws;
+  head.fill(-1);
+  prev.fill(-1);
 
-  const insert = (pos: number): void => {
-    if (pos + 2 >= n) {
-      return;
-    }
-    const h = hash3(data, pos);
-    prev[pos & WMASK] = head[h] ?? -1;
-    head[h] = pos;
-  };
+  const maxChain = config.maxChain;
+  const niceLength = config.niceLength;
+  const lazy = config.lazy;
+  const insertAll = config.insertAll;
+  const lastHashPos = n - 3;
 
-  const findMatch = (pos: number): MatchToken | undefined => {
-    if (pos + MIN_MATCH > n) {
-      return undefined;
+  let matchLenOut = 0;
+  let matchDistOut = 0;
+
+  const findMatch = (pos: number): boolean => {
+    if (pos > lastHashPos) {
+      return false;
     }
-    const h = hash3(data, pos);
+    const b0 = data[pos] ?? 0;
+    const b1 = data[pos + 1] ?? 0;
+    const b2 = data[pos + 2] ?? 0;
+    const h = ((b0 << 10) ^ (b1 << 5) ^ b2) & HASH_MASK;
     let p = head[h] ?? -1;
     let bestLen = MIN_MATCH - 1;
     let bestPos = -1;
-    let chain = config.maxChain;
+    let chain = maxChain;
+    const rem = n - pos;
+    const maxLen = rem < MAX_MATCH ? rem : MAX_MATCH;
+    let endByte = data[pos + bestLen] ?? 0;
+
     while (p >= 0 && chain > 0) {
       chain -= 1;
       const dist = pos - p;
       if (dist > 0 && dist <= WSIZE) {
-        const max = n - pos < MAX_MATCH ? n - pos : MAX_MATCH;
-        const len = matchLen(data, pos, p, max);
-        if (len > bestLen) {
-          bestLen = len;
-          bestPos = p;
-          if (len >= config.niceLength) {
-            break;
+        // Quick-reject on the byte that must match to beat `bestLen` plus first 2 bytes.
+        if (
+          (data[p + bestLen] ?? 0) === endByte &&
+          (data[p] ?? 0) === b0 &&
+          (data[p + 1] ?? 0) === b1
+        ) {
+          let len = 2;
+          while (len < maxLen && (data[pos + len] ?? 0) === (data[p + len] ?? 0)) {
+            len += 1;
+          }
+          if (len > bestLen) {
+            bestLen = len;
+            bestPos = p;
+            if (len >= niceLength || len === maxLen) {
+              break;
+            }
+            endByte = data[pos + bestLen] ?? 0;
           }
         }
       }
@@ -108,54 +129,91 @@ export function lz77(data: Uint8Array, config: Lz77Config): Token[] {
       }
       p = next;
     }
+
     if (bestPos < 0 || bestLen < MIN_MATCH) {
-      return undefined;
+      return false;
     }
-    return { kind: "match", length: bestLen, distance: pos - bestPos };
+    matchLenOut = bestLen;
+    matchDistOut = pos - bestPos;
+    return true;
   };
 
+  let count = 0;
   let i = 0;
   while (i < n) {
-    const match = findMatch(i);
-    if (match !== undefined && config.lazy > 0 && i + 1 < n && match.length < config.lazy) {
-      insert(i);
-      const next = findMatch(i + 1);
-      if (next !== undefined && next.length > match.length) {
-        tokens.push({ kind: "lit", value: data[i] ?? 0 });
-        i += 1;
+    if (findMatch(i)) {
+      const mLen = matchLenOut;
+      const mDist = matchDistOut;
+      if (lazy > 0 && i + 1 < n && mLen < lazy) {
+        if (i <= lastHashPos) {
+          const h =
+            (((data[i] ?? 0) << 10) ^ ((data[i + 1] ?? 0) << 5) ^ (data[i + 2] ?? 0)) & HASH_MASK;
+          prev[i & WMASK] = head[h] ?? -1;
+          head[h] = i;
+        }
+        if (findMatch(i + 1) && matchLenOut > mLen) {
+          lits[count] = data[i] ?? 0;
+          dists[count] = 0;
+          count += 1;
+          i += 1;
+          continue;
+        }
+        const end = i + mLen;
+        if (insertAll) {
+          const lim = end - 1 < lastHashPos ? end - 1 : lastHashPos;
+          for (let p = i + 1; p <= lim; p++) {
+            const h =
+              (((data[p] ?? 0) << 10) ^ ((data[p + 1] ?? 0) << 5) ^ (data[p + 2] ?? 0)) & HASH_MASK;
+            prev[p & WMASK] = head[h] ?? -1;
+            head[h] = p;
+          }
+        } else if (i + 1 <= lastHashPos) {
+          const p = i + 1;
+          const h =
+            (((data[p] ?? 0) << 10) ^ ((data[p + 1] ?? 0) << 5) ^ (data[p + 2] ?? 0)) & HASH_MASK;
+          prev[p & WMASK] = head[h] ?? -1;
+          head[h] = p;
+        }
+        lits[count] = mLen;
+        dists[count] = mDist;
+        count += 1;
+        i = end;
         continue;
       }
-      const end = i + match.length;
-      if (config.insertAll) {
-        for (let p = i + 1; p < end; p++) {
-          insert(p);
+
+      const end = i + mLen;
+      if (insertAll) {
+        const lim = end - 1 < lastHashPos ? end - 1 : lastHashPos;
+        for (let p = i; p <= lim; p++) {
+          const h =
+            (((data[p] ?? 0) << 10) ^ ((data[p + 1] ?? 0) << 5) ^ (data[p + 2] ?? 0)) & HASH_MASK;
+          prev[p & WMASK] = head[h] ?? -1;
+          head[h] = p;
         }
-      } else {
-        insert(i + 1);
+      } else if (i <= lastHashPos) {
+        const h =
+          (((data[i] ?? 0) << 10) ^ ((data[i + 1] ?? 0) << 5) ^ (data[i + 2] ?? 0)) & HASH_MASK;
+        prev[i & WMASK] = head[h] ?? -1;
+        head[h] = i;
       }
-      tokens.push(match);
+      lits[count] = mLen;
+      dists[count] = mDist;
+      count += 1;
       i = end;
       continue;
     }
 
-    if (match !== undefined) {
-      const end = i + match.length;
-      if (config.insertAll) {
-        for (let p = i; p < end; p++) {
-          insert(p);
-        }
-      } else {
-        insert(i);
-      }
-      tokens.push(match);
-      i = end;
-      continue;
+    lits[count] = data[i] ?? 0;
+    dists[count] = 0;
+    count += 1;
+    if (i <= lastHashPos) {
+      const h =
+        (((data[i] ?? 0) << 10) ^ ((data[i + 1] ?? 0) << 5) ^ (data[i + 2] ?? 0)) & HASH_MASK;
+      prev[i & WMASK] = head[h] ?? -1;
+      head[h] = i;
     }
-
-    tokens.push({ kind: "lit", value: data[i] ?? 0 });
-    insert(i);
     i += 1;
   }
 
-  return tokens;
+  return count;
 }

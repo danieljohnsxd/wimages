@@ -58,35 +58,47 @@ export class BitWriter {
     this.bitCount += n;
     while (this.bitCount >= 8) {
       this.bitCount -= 8;
-      this.pushStuffed((this.acc >> this.bitCount) & 0xff);
+      const byte = (this.acc >> this.bitCount) & 0xff;
       this.acc &= this.bitCount === 0 ? 0 : (1 << this.bitCount) - 1;
+      if (this.byteLen + 2 > this.buf.length) {
+        this.buf = grow(this.buf, this.byteLen, 2);
+      }
+      this.buf[this.byteLen] = byte;
+      this.byteLen += 1;
+      if (byte === 0xff) {
+        this.buf[this.byteLen] = 0;
+        this.byteLen += 1;
+      }
     }
   }
 
   finish(): Uint8Array {
     if (this.bitCount > 0) {
       const byte = (this.acc << (8 - this.bitCount)) | ((1 << (8 - this.bitCount)) - 1);
-      this.pushStuffed(byte & 0xff);
+      if (this.byteLen + 2 > this.buf.length) {
+        this.buf = grow(this.buf, this.byteLen, 2);
+      }
+      this.buf[this.byteLen] = byte & 0xff;
+      this.byteLen += 1;
+      if ((byte & 0xff) === 0xff) {
+        this.buf[this.byteLen] = 0;
+        this.byteLen += 1;
+      }
       this.acc = 0;
       this.bitCount = 0;
     }
     return this.buf.subarray(0, this.byteLen);
   }
-
-  private pushStuffed(byte: number): void {
-    this.buf = grow(this.buf, this.byteLen, byte === 0xff ? 2 : 1);
-    this.buf[this.byteLen] = byte;
-    this.byteLen += 1;
-    if (byte === 0xff) {
-      this.buf[this.byteLen] = 0;
-      this.byteLen += 1;
-    }
-  }
 }
 
-/** MSB-first entropy reader. Unstuffs 0xFF00; leaves RST / other markers unread. */
+/**
+ * MSB-first entropy reader with multi-byte reservoir for fast Huffman lookup.
+ * Unstuffs 0xFF00; leaves RST / other markers unread and rewinds any unused
+ * prefetched whole bytes on `offset` / `alignByte`.
+ */
 export class BitReader {
   private readonly data: Uint8Array;
+  private readonly dataStart: number;
   private index: number;
   private acc = 0;
   private bitCount = 0;
@@ -104,35 +116,138 @@ export class BitReader {
 
   constructor(data: Uint8Array, offset: number) {
     this.data = data;
+    this.dataStart = offset;
     this.index = offset;
+  }
+
+  /** Rewind `unused` whole bytes that were prefetched into `acc` but never consumed. */
+  private rewindOffset(): number {
+    let pos = this.markerAt !== undefined ? this.markerAt : this.index;
+    let unused = this.bitCount >> 3;
+    while (unused > 0 && pos > this.dataStart) {
+      pos -= 1;
+      if (pos > this.dataStart && this.data[pos] === 0x00 && this.data[pos - 1] === 0xff) {
+        pos -= 1;
+      }
+      unused -= 1;
+    }
+    return pos;
   }
 
   /** Byte index of the next unused byte, or of a pending marker. */
   get offset(): number {
+    if (this.bitCount >= 8) {
+      return this.rewindOffset();
+    }
     if (this.markerAt !== undefined) {
       return this.markerAt;
     }
     return this.index;
   }
 
+  /** Fill up to `need` bits without throwing on EOF or triggering overrun on a marker. */
+  private tryFill(need: number): number {
+    const data = this.data;
+    const len = data.length;
+    while (this.bitCount < need && this.marker === undefined && this.index < len) {
+      const start = this.index;
+      const b = data[start]!;
+      this.index = start + 1;
+      if (b !== 0xff) {
+        this.acc = (this.acc << 8) | b;
+        this.bitCount += 8;
+        continue;
+      }
+      if (this.index >= len) {
+        // Leave `index` at start so `readBit`/`readBits` reports truncated entropy stream if needed.
+        this.index = start;
+        return this.bitCount;
+      }
+      const n = data[this.index]!;
+      this.index += 1;
+      if (n === 0x00) {
+        this.acc = (this.acc << 8) | 0xff;
+        this.bitCount += 8;
+        continue;
+      }
+      this.marker = n;
+      this.markerAt = start;
+      return this.bitCount;
+    }
+    return this.bitCount;
+  }
+
+  /**
+   * Peek the next `n` bits (1..16) for table-driven Huffman decode, zero-padding
+   * past a marker or EOF without setting `overrun` or throwing.
+   */
+  peekBits(n: number): number {
+    if (this.bitCount < n) {
+      this.tryFill(n);
+    }
+    if (this.bitCount >= n) {
+      return (this.acc >>> (this.bitCount - n)) & ((1 << n) - 1);
+    }
+    return (this.acc << (n - this.bitCount)) & ((1 << n) - 1);
+  }
+
+  /** Consume `n` bits that were already peeked (or read past marker as zeros). */
+  consumeBits(n: number): void {
+    if (this.bitCount >= n) {
+      this.bitCount -= n;
+      this.acc &= this.bitCount === 0 ? 0 : (1 << this.bitCount) - 1;
+      return;
+    }
+    this.tryFill(n);
+    if (this.bitCount >= n) {
+      this.bitCount -= n;
+      this.acc &= this.bitCount === 0 ? 0 : (1 << this.bitCount) - 1;
+      return;
+    }
+    if (this.marker !== undefined) {
+      this.overrun = true;
+      this.bitCount = 0;
+      this.acc = 0;
+      return;
+    }
+    throw jpegError("truncated entropy stream");
+  }
+
   readBit(): number {
-    if (this.bitCount === 0) {
-      this.acc = this.nextStuffedByte();
-      this.bitCount = 8;
+    if (this.bitCount === 0 && this.tryFill(8) === 0) {
+      if (this.marker !== undefined) {
+        this.overrun = true;
+        return 0;
+      }
+      throw jpegError("truncated entropy stream");
     }
     this.bitCount -= 1;
-    return (this.acc >> this.bitCount) & 1;
+    const bit = (this.acc >>> this.bitCount) & 1;
+    this.acc &= this.bitCount === 0 ? 0 : (1 << this.bitCount) - 1;
+    return bit;
   }
 
   readBits(n: number): number {
     if (n <= 0) {
       return 0;
     }
-    let v = 0;
-    for (let i = 0; i < n; i++) {
-      v = (v << 1) | this.readBit();
+    if (this.bitCount < n) {
+      this.tryFill(n);
     }
-    return v;
+    if (this.bitCount >= n) {
+      this.bitCount -= n;
+      const v = (this.acc >>> this.bitCount) & ((1 << n) - 1);
+      this.acc &= this.bitCount === 0 ? 0 : (1 << this.bitCount) - 1;
+      return v;
+    }
+    if (this.marker !== undefined) {
+      this.overrun = true;
+      const v = (this.acc << (n - this.bitCount)) & ((1 << n) - 1);
+      this.bitCount = 0;
+      this.acc = 0;
+      return v;
+    }
+    throw jpegError("truncated entropy stream");
   }
 
   get exhausted(): boolean {
@@ -147,6 +262,11 @@ export class BitReader {
 
   /** Discard leftover bits in the current byte (T.81 restart / scan end). */
   alignByte(): void {
+    if (this.bitCount >= 8) {
+      this.index = this.rewindOffset();
+      this.marker = undefined;
+      this.markerAt = undefined;
+    }
     this.acc = 0;
     this.bitCount = 0;
   }
@@ -185,6 +305,7 @@ export class BitReader {
     }
     if (n >= 0xd0 && n <= 0xd7) {
       this.index = i + 2;
+      this.overrun = false;
       return;
     }
     if (n === 0x00) {
@@ -192,33 +313,5 @@ export class BitReader {
       return;
     }
     throw jpegError(`expected restart marker, found 0xFF${n.toString(16).padStart(2, "0")}`);
-  }
-
-  private nextStuffedByte(): number {
-    if (this.marker !== undefined) {
-      this.overrun = true;
-      return 0;
-    }
-    const start = this.index;
-    const b = this.data[this.index];
-    if (b === undefined) {
-      throw jpegError("truncated entropy stream");
-    }
-    this.index += 1;
-    if (b !== 0xff) {
-      return b;
-    }
-    const n = this.data[this.index];
-    if (n === undefined) {
-      throw jpegError("truncated entropy stream");
-    }
-    this.index += 1;
-    if (n === 0x00) {
-      return 0xff;
-    }
-    this.marker = n;
-    this.markerAt = start;
-    this.overrun = true;
-    return 0;
   }
 }

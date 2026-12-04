@@ -111,6 +111,7 @@ export function parseSofHeader(payload: Uint8Array): JpegSofHeader {
   let maxH = 1;
   let maxV = 1;
   const raw: Array<{ id: number; h: number; v: number; qTable: number }> = [];
+  const seenIds = new Set<number>();
   for (let c = 0; c < n; c++) {
     const o = 6 + c * 3;
     const id = u8(payload, o);
@@ -118,6 +119,10 @@ export function parseSofHeader(payload: Uint8Array): JpegSofHeader {
     const h = hv >> 4;
     const v = hv & 0x0f;
     const qTable = u8(payload, o + 2);
+    if (seenIds.has(id)) {
+      throw jpegError("duplicate component id in SOF");
+    }
+    seenIds.add(id);
     if (h < 1 || h > 4 || v < 1 || v > 4) {
       throw jpegError("invalid sampling factor");
     }
@@ -203,4 +208,34 @@ export function precisionMessage(precision: number): string {
     return "12-bit precision is not supported";
   }
   return `${precision}-bit precision is not supported`;
+}
+
+/**
+ * Skip JPEG entropy-coded scan bytes starting at `start` up to the next
+ * non-stuffed, non-restart marker (returns the offset of its leading `0xFF`,
+ * or `data.length` if none is found). Handles `0xFF 0xFF 0xD0..0xD7` fill bytes.
+ */
+export function skipJpegEntropy(data: Uint8Array, start: number): number {
+  let pos = start;
+  const len = data.length;
+  while (pos < len) {
+    if (data[pos] !== 0xff) {
+      pos += 1;
+      continue;
+    }
+    const markerStart = pos;
+    while (pos < len && data[pos] === 0xff) {
+      pos += 1;
+    }
+    if (pos >= len) {
+      return markerStart;
+    }
+    const next = data[pos];
+    if (next === 0x00 || (next !== undefined && next >= 0xd0 && next <= 0xd7)) {
+      pos += 1;
+      continue;
+    }
+    return markerStart;
+  }
+  return len;
 }

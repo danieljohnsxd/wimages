@@ -1,11 +1,11 @@
-import { zlibInflate } from "../deflate/zlib.ts";
+import { zlibInflate, zlibInflateStream } from "../deflate/zlib.ts";
 import { applyOrientation } from "../jpeg/exif.ts";
 import { checkDimensions, DEFAULT_MAX_PIXELS, type DecodeLimits } from "../limits.ts";
 import { exifOrientation } from "../metadata.ts";
 import type { PixelBuffer } from "../pixels.ts";
 import { concatBytes, parsePngChunks, readUint16BE, readUint32BE, type PngChunk } from "./chunk.ts";
 import { pngError, pngRangeError } from "./error.ts";
-import { unfilterImage } from "./filter.ts";
+import { unfilterImage, unfilterScanline } from "./filter.ts";
 
 const ADAM7 = [
   { x0: 0, y0: 0, dx: 8, dy: 8 },
@@ -36,6 +36,12 @@ export type PngColorState = {
   readonly rgbKey: readonly [number, number, number] | undefined;
 };
 
+export type PngStreamHeader = PngIhdrInfo & {
+  /** True when the PNG header guarantees every pixel has alpha = 255. */
+  readonly opaque: boolean;
+  readonly orientation: number;
+};
+
 function firstChunk(chunks: readonly PngChunk[], type: string): PngChunk | undefined {
   for (const chunk of chunks) {
     if (chunk.type === type) {
@@ -45,7 +51,7 @@ function firstChunk(chunks: readonly PngChunk[], type: string): PngChunk | undef
   return undefined;
 }
 
-export function concatIdat(chunks: readonly PngChunk[]): Uint8Array {
+export function idatChunks(chunks: readonly PngChunk[]): Uint8Array[] {
   const parts: Uint8Array[] = [];
   for (const chunk of chunks) {
     if (chunk.type === "IDAT") {
@@ -55,7 +61,11 @@ export function concatIdat(chunks: readonly PngChunk[]): Uint8Array {
   if (parts.length === 0) {
     throw pngError("no IDAT data");
   }
-  return concatBytes(parts);
+  return parts;
+}
+
+export function concatIdat(chunks: readonly PngChunk[]): Uint8Array {
+  return concatBytes(idatChunks(chunks));
 }
 
 function channelCount(colorType: number): number {
@@ -188,6 +198,91 @@ function unpackLine(
   }
 }
 
+/** Fast sequential row unpack into contiguous RGBA `dst[dstOff .. dstOff + width * 4)`. */
+function unpackSequentialRow(
+  row: Uint8Array,
+  width: number,
+  bitDepth: number,
+  colorType: number,
+  color: PngColorState,
+  dst: Uint8Array,
+  dstOff: number,
+): void {
+  if (bitDepth === 8) {
+    if (colorType === 6) {
+      dst.set(row.subarray(0, width * 4), dstOff);
+      return;
+    }
+    if (colorType === 2 && color.rgbKey === undefined) {
+      let si = 0;
+      let di = dstOff;
+      for (let x = 0; x < width; x++) {
+        dst[di] = row[si] ?? 0;
+        dst[di + 1] = row[si + 1] ?? 0;
+        dst[di + 2] = row[si + 2] ?? 0;
+        dst[di + 3] = 255;
+        si += 3;
+        di += 4;
+      }
+      return;
+    }
+    if (colorType === 0 && color.grayKey === undefined) {
+      let di = dstOff;
+      for (let x = 0; x < width; x++) {
+        const g = row[x] ?? 0;
+        dst[di] = g;
+        dst[di + 1] = g;
+        dst[di + 2] = g;
+        dst[di + 3] = 255;
+        di += 4;
+      }
+      return;
+    }
+    if (colorType === 4) {
+      let si = 0;
+      let di = dstOff;
+      for (let x = 0; x < width; x++) {
+        const g = row[si] ?? 0;
+        dst[di] = g;
+        dst[di + 1] = g;
+        dst[di + 2] = g;
+        dst[di + 3] = row[si + 1] ?? 255;
+        si += 2;
+        di += 4;
+      }
+      return;
+    }
+    if (colorType === 3) {
+      const palette = color.palette;
+      if (palette === undefined) {
+        throw pngError("palette PNG missing PLTE");
+      }
+      let di = dstOff;
+      for (let x = 0; x < width; x++) {
+        const c = palette[row[x] ?? 0];
+        if (c === undefined) {
+          throw pngError("palette index out of range");
+        }
+        dst[di] = c.r;
+        dst[di + 1] = c.g;
+        dst[di + 2] = c.b;
+        dst[di + 3] = c.a;
+        di += 4;
+      }
+      return;
+    }
+  }
+
+  const { palette, grayKey, rgbKey } = color;
+  unpackLine(row, width, bitDepth, colorType, palette, grayKey, rgbKey, (x, r, g, b, a) => {
+    const o = dstOff + (x << 2);
+    dst[o] = r;
+    dst[o + 1] = g;
+    dst[o + 2] = b;
+    dst[o + 3] = a;
+  });
+}
+
 function parsePalette(
   plte: Uint8Array,
   trns: Uint8Array | undefined,
@@ -234,6 +329,13 @@ export function parsePngIhdr(data: Uint8Array): PngIhdrInfo {
     throw pngError("indexed PNG cannot be 16-bit");
   }
   channelCount(colorType);
+  if (
+    (colorType === 2 || colorType === 4 || colorType === 6) &&
+    bitDepth !== 8 &&
+    bitDepth !== 16
+  ) {
+    throw pngError(`unsupported bit depth ${bitDepth} for color type ${colorType}`);
+  }
   return { width, height, bitDepth, colorType, interlace };
 }
 
@@ -258,6 +360,28 @@ export function pngColorState(chunks: readonly PngChunk[], colorType: number): P
     rgbKey = [readUint16BE(trns.data, 0), readUint16BE(trns.data, 2), readUint16BE(trns.data, 4)];
   }
   return { palette, grayKey, rgbKey };
+}
+
+export function isPngHeaderOpaque(colorType: number, color: PngColorState): boolean {
+  if (colorType === 0) {
+    return color.grayKey === undefined;
+  }
+  if (colorType === 2) {
+    return color.rgbKey === undefined;
+  }
+  if (colorType === 3) {
+    const pal = color.palette;
+    if (pal === undefined) {
+      return false;
+    }
+    for (let i = 0; i < pal.length; i++) {
+      if ((pal[i]?.a ?? 255) !== 255) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 export function expectedInflatedSize(
@@ -332,6 +456,90 @@ export function applyPngOrientation(
   return applyOrientation(image, exifOrientation(exif?.data));
 }
 
+/**
+ * Stream a sequential (`interlace === 0`) PNG's IDAT chunks through a 64 KB
+ * sliding-window inflater and two scanline buffers (`prev` + `curr`), emitting
+ * each unpacked RGBA row via `onRow(y, rgbaRow)` without ever allocating the
+ * full inflated buffer or concatenating IDAT chunks.
+ */
+function streamSequentialIdat(
+  idatSlices: readonly Uint8Array[],
+  width: number,
+  height: number,
+  bitDepth: number,
+  colorType: number,
+  color: PngColorState,
+  onRow: (y: number, rgbaRow: Uint8Array) => void,
+): void {
+  const channels = channelCount(colorType);
+  const bitsPerPixel = bitDepth * channels;
+  const bytesPerPixel = Math.max(1, Math.floor(bitsPerPixel / 8));
+  const stride = Math.ceil((width * bitsPerPixel) / 8);
+  const expected = height * (1 + stride);
+
+  let prevBuf = new Uint8Array(stride);
+  let currBuf = new Uint8Array(stride);
+  let hasPrev = false;
+  const rgbaRow = new Uint8Array(width * 4);
+
+  let y = 0;
+  let filterType = -1;
+  let rowPos = 0;
+
+  const total = zlibInflateStream(
+    idatSlices,
+    (buf, offset, length) => {
+      let i = offset;
+      const end = offset + length;
+      while (i < end) {
+        if (filterType < 0) {
+          filterType = buf[i] ?? 0;
+          i += 1;
+          if (filterType > 4) {
+            throw pngError(`unsupported filter type ${filterType}`);
+          }
+          if (stride === 0) {
+            onRow(y, rgbaRow);
+            y += 1;
+            filterType = -1;
+          }
+          continue;
+        }
+        const need = stride - rowPos;
+        const avail = end - i;
+        const take = avail < need ? avail : need;
+        currBuf.set(buf.subarray(i, i + take), rowPos);
+        rowPos += take;
+        i += take;
+
+        if (rowPos === stride) {
+          unfilterScanline(
+            filterType,
+            currBuf,
+            hasPrev ? prevBuf : undefined,
+            stride,
+            bytesPerPixel,
+          );
+          unpackSequentialRow(currBuf, width, bitDepth, colorType, color, rgbaRow, 0);
+          onRow(y, rgbaRow);
+          y += 1;
+          const tmp = prevBuf;
+          prevBuf = currBuf;
+          currBuf = tmp;
+          hasPrev = true;
+          filterType = -1;
+          rowPos = 0;
+        }
+      }
+    },
+    expected,
+  );
+
+  if (total !== expected || y !== height) {
+    throw pngError("inflated IDAT length does not match scanlines");
+  }
+}
+
 /** Inflate a zlib image (IDAT / fdAT payload) to packed 8-bit RGBA. */
 export function decodePngZlibToRgba(
   compressed: Uint8Array,
@@ -342,6 +550,15 @@ export function decodePngZlibToRgba(
   interlace: number,
   color: PngColorState,
 ): Uint8Array {
+  if (interlace === 0) {
+    const rgba = new Uint8Array(width * height * 4);
+    const rowBytes = width * 4;
+    streamSequentialIdat([compressed], width, height, bitDepth, colorType, color, (y, rgbaRow) => {
+      rgba.set(rgbaRow, y * rowBytes);
+    });
+    return rgba;
+  }
+
   const channels = channelCount(colorType);
   const bitsPerPixel = bitDepth * channels;
   const bytesPerPixel = Math.max(1, Math.floor(bitsPerPixel / 8));
@@ -352,18 +569,6 @@ export function decodePngZlibToRgba(
   }
   const rgba = new Uint8Array(width * height * 4);
   const { palette, grayKey, rgbKey } = color;
-
-  if (interlace === 0) {
-    const stride = Math.ceil((width * bitsPerPixel) / 8);
-    const lines = unfilterImage(inflated, height, stride, bytesPerPixel);
-    for (let y = 0; y < height; y++) {
-      const row = lines[y] ?? new Uint8Array(stride);
-      unpackLine(row, width, bitDepth, colorType, palette, grayKey, rgbKey, (x, r, g, b, a) => {
-        writePixel(rgba, width, x, y, r, g, b, a);
-      });
-    }
-    return rgba;
-  }
 
   let offset = 0;
   for (const pass of ADAM7) {
@@ -388,10 +593,13 @@ export function decodePngZlibToRgba(
   return rgba;
 }
 
-/** Decode a PNG to packed 8-bit RGBA. Sequential and Adam7. First IDAT frame only (not APNG). */
-export function decodePng(bytes: Uint8Array, options?: PngDecodeOptions): PixelBuffer {
-  const orientation = resolvePngOrientation(options?.orientation);
-  const chunks = parsePngChunks(bytes);
+/** Decode pre-parsed PNG chunks and stream file-order RGBA rows `0 .. height - 1`. */
+export function decodePngChunksToRows(
+  chunks: readonly PngChunk[],
+  options: DecodeLimits | undefined,
+  onHeader: (header: PngStreamHeader) => void,
+  onRow: (y: number, rgbaRow: Uint8Array) => void,
+): PngStreamHeader {
   const ihdr = chunks[0];
   if (ihdr === undefined || ihdr.type !== "IHDR") {
     throw pngError("must start with a 13-byte IHDR");
@@ -399,7 +607,29 @@ export function decodePng(bytes: Uint8Array, options?: PngDecodeOptions): PixelB
   const header = parsePngIhdr(ihdr.data);
   checkPngDecodeBudget(header, options?.maxPixels);
   const color = pngColorState(chunks, header.colorType);
-  const data = decodePngZlibToRgba(
+  const exif = firstChunk(chunks, "eXIf");
+  const orientation = exifOrientation(exif?.data);
+  const info: PngStreamHeader = {
+    ...header,
+    opaque: isPngHeaderOpaque(header.colorType, color),
+    orientation,
+  };
+  onHeader(info);
+
+  if (header.interlace === 0) {
+    streamSequentialIdat(
+      idatChunks(chunks),
+      header.width,
+      header.height,
+      header.bitDepth,
+      header.colorType,
+      color,
+      onRow,
+    );
+    return info;
+  }
+
+  const rgba = decodePngZlibToRgba(
     concatIdat(chunks),
     header.width,
     header.height,
@@ -408,9 +638,87 @@ export function decodePng(bytes: Uint8Array, options?: PngDecodeOptions): PixelB
     header.interlace,
     color,
   );
+  const rowBytes = header.width * 4;
+  for (let y = 0; y < header.height; y++) {
+    onRow(y, rgba.subarray(y * rowBytes, (y + 1) * rowBytes));
+  }
+  return info;
+}
+
+/**
+ * Decode a PNG and stream its file-order RGBA rows `0 .. height - 1` to
+ * `onRow`. Sequential PNGs (`interlace === 0`) stream directly from IDAT chunks
+ * through a 64 KB inflate window and two scanline buffers without materializing
+ * either the inflated scanlines or a full-resolution RGBA buffer.
+ */
+export function decodePngToRows(
+  bytes: Uint8Array,
+  options: DecodeLimits | undefined,
+  onHeader: (header: PngStreamHeader) => void,
+  onRow: (y: number, rgbaRow: Uint8Array) => void,
+): PngStreamHeader {
+  const chunks = parsePngChunks(bytes, {
+    onIhdr: (data) => {
+      checkPngDecodeBudget(parsePngIhdr(data), options?.maxPixels);
+    },
+  });
+  return decodePngChunksToRows(chunks, options, onHeader, onRow);
+}
+
+/** Decode pre-parsed PNG chunks to packed 8-bit RGBA. */
+export function decodePngFromChunks(
+  chunks: readonly PngChunk[],
+  options?: PngDecodeOptions,
+): PixelBuffer {
+  const orientation = resolvePngOrientation(options?.orientation);
+  const ihdr = chunks[0];
+  if (ihdr === undefined || ihdr.type !== "IHDR") {
+    throw pngError("must start with a 13-byte IHDR");
+  }
+  const header = parsePngIhdr(ihdr.data);
+  checkPngDecodeBudget(header, options?.maxPixels);
+  const color = pngColorState(chunks, header.colorType);
+
+  let data: Uint8Array;
+  if (header.interlace === 0) {
+    data = new Uint8Array(header.width * header.height * 4);
+    const rowBytes = header.width * 4;
+    streamSequentialIdat(
+      idatChunks(chunks),
+      header.width,
+      header.height,
+      header.bitDepth,
+      header.colorType,
+      color,
+      (y, rgbaRow) => {
+        data.set(rgbaRow, y * rowBytes);
+      },
+    );
+  } else {
+    data = decodePngZlibToRgba(
+      concatIdat(chunks),
+      header.width,
+      header.height,
+      header.bitDepth,
+      header.colorType,
+      header.interlace,
+      color,
+    );
+  }
   return applyPngOrientation(
     { width: header.width, height: header.height, data },
     chunks,
     orientation,
   );
+}
+
+/** Decode a PNG to packed 8-bit RGBA. Sequential and Adam7. First IDAT frame only (not APNG). */
+export function decodePng(bytes: Uint8Array, options?: PngDecodeOptions): PixelBuffer {
+  resolvePngOrientation(options?.orientation);
+  const chunks = parsePngChunks(bytes, {
+    onIhdr: (data) => {
+      checkPngDecodeBudget(parsePngIhdr(data), options?.maxPixels);
+    },
+  });
+  return decodePngFromChunks(chunks, options);
 }

@@ -1,27 +1,38 @@
 /**
  * Component upsampling into one output row.
  *
+ * Supports both full component planes (`ringH === planeH`) and bounded ring
+ * buffers (`ringH < planeH`) so streaming MCU-row decode produces bit-identical
+ * output without materializing full-image component planes.
+ *
  * Fancy paths match libjpeg-turbo `jdsample.c` (triangle filter, ordered-dither
  * rounding). Other ratios replicate, as turbo does for non-h2v1/h2v2/h1v2.
  */
+
+function rowOffset(sy: number, planeW: number, ringH: number): number {
+  return (sy % ringH) * planeW;
+}
 
 /** Copy a full-size component row. `outW` is the image width, not MCU padding. */
 function copyFullRow(
   plane: Uint8Array,
   planeW: number,
   planeH: number,
+  ringH: number,
   outY: number,
   dst: Uint8Array,
   outW: number,
 ): void {
   const sy = outY < planeH ? outY : planeH - 1;
-  dst.set(plane.subarray(sy * planeW, sy * planeW + outW));
+  const off = rowOffset(sy, planeW, ringH);
+  dst.set(plane.subarray(off, off + outW));
 }
 
 function nearestRow(
   plane: Uint8Array,
   planeW: number,
   planeH: number,
+  ringH: number,
   sampH: number,
   sampV: number,
   maxH: number,
@@ -31,7 +42,7 @@ function nearestRow(
   outW: number,
 ): void {
   const sy = Math.min(planeH - 1, Math.floor((outY * sampV) / maxV));
-  const row = sy * planeW;
+  const row = rowOffset(sy, planeW, ringH);
   if (sampH === maxH) {
     for (let x = 0; x < outW; x++) {
       dst[x] = plane[row + Math.min(planeW - 1, x)] ?? 0;
@@ -50,12 +61,13 @@ function fancyH2V1(
   planeW: number,
   srcW: number,
   srcH: number,
+  ringH: number,
   outY: number,
   dst: Uint8Array,
   outW: number,
 ): void {
   const sy = outY < srcH ? outY : srcH - 1;
-  const off = sy * planeW;
+  const off = rowOffset(sy, planeW, ringH);
   const s0 = plane[off] ?? 0;
   const s1 = plane[off + 1] ?? 0;
   dst[0] = s0;
@@ -104,14 +116,15 @@ function fancyH1V2(
   planeW: number,
   srcW: number,
   srcH: number,
+  ringH: number,
   outY: number,
   dst: Uint8Array,
   outW: number,
 ): void {
   const { nearest, other, lower } = fancyNeighborRow(outY, srcH);
   const bias = lower ? 2 : 1;
-  const off0 = nearest * planeW;
-  const off1 = other * planeW;
+  const off0 = rowOffset(nearest, planeW, ringH);
+  const off1 = rowOffset(other, planeW, ringH);
   const n = outW < srcW ? outW : srcW;
   for (let x = 0; x < n; x++) {
     dst[x] = ((plane[off0 + x] ?? 0) * 3 + (plane[off1 + x] ?? 0) + bias) >> 2;
@@ -127,13 +140,14 @@ function fancyH2V2(
   planeW: number,
   srcW: number,
   srcH: number,
+  ringH: number,
   outY: number,
   dst: Uint8Array,
   outW: number,
 ): void {
   const { nearest, other } = fancyNeighborRow(outY, srcH);
-  const off0 = nearest * planeW;
-  const off1 = other * planeW;
+  const off0 = rowOffset(nearest, planeW, ringH);
+  const off1 = rowOffset(other, planeW, ringH);
 
   let cur = (plane[off0] ?? 0) * 3 + (plane[off1] ?? 0);
   let next = (plane[off0 + 1] ?? 0) * 3 + (plane[off1 + 1] ?? 0);
@@ -172,9 +186,10 @@ export function upsampleComponentRow(
   outY: number,
   dst: Uint8Array,
   fancy: boolean,
+  ringH = planeH,
 ): void {
   if (sampH === maxH && sampV === maxV) {
-    copyFullRow(plane, planeW, planeH, outY, dst, outW);
+    copyFullRow(plane, planeW, planeH, ringH, outY, dst, outW);
     return;
   }
 
@@ -186,17 +201,17 @@ export function upsampleComponentRow(
   const v1 = sampV === maxV;
 
   if (fancy && h2 && v1 && srcW > 2) {
-    fancyH2V1(plane, planeW, srcW, srcH, outY, dst, outW);
+    fancyH2V1(plane, planeW, srcW, srcH, ringH, outY, dst, outW);
     return;
   }
   if (fancy && h2 && v2 && srcW > 2) {
-    fancyH2V2(plane, planeW, srcW, srcH, outY, dst, outW);
+    fancyH2V2(plane, planeW, srcW, srcH, ringH, outY, dst, outW);
     return;
   }
   if (fancy && h1 && v2) {
-    fancyH1V2(plane, planeW, srcW, srcH, outY, dst, outW);
+    fancyH1V2(plane, planeW, srcW, srcH, ringH, outY, dst, outW);
     return;
   }
 
-  nearestRow(plane, planeW, planeH, sampH, sampV, maxH, maxV, outY, dst, outW);
+  nearestRow(plane, planeW, planeH, ringH, sampH, sampV, maxH, maxV, outY, dst, outW);
 }

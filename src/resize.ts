@@ -2,6 +2,12 @@
  * Separable RGBA resize. Horizontal then vertical, with filter support stretched
  * by the downscale ratio so large reductions do not alias. Filtering is done in
  * premultiplied alpha (skipped when every pixel is opaque).
+ *
+ * Uses a bounded ring buffer of `vert.maxCount` horizontally-resampled rows
+ * (~0.5 MB for a 12–21 MP → 2048 downscale instead of a full `dstW × srcH`
+ * Float32 plane), and exposes `createRowResizer` so streaming decoders can feed
+ * rows directly into the resizer without ever materializing a full-resolution
+ * RGBA buffer.
  */
 
 import { checkDimensions } from "./limits.ts";
@@ -29,6 +35,18 @@ type Contribs = {
   readonly maxCount: number;
 };
 
+/**
+ * Row-streaming resizer: feed source rows `0 .. srcH - 1` via `pushRow`, then
+ * call `finish()` to retrieve the resized `PixelBuffer`. Memory is bounded to
+ * the output buffer plus `vert.maxCount` horizontally-resampled Float32 rows.
+ */
+export type RowResizer = {
+  readonly width: number;
+  readonly height: number;
+  pushRow(srcRow: Uint8Array, offset?: number): void;
+  finish(): PixelBuffer;
+};
+
 const INV_255 = 1 / 255;
 const LANCZOS_RADIUS = 3;
 const PI = Math.PI;
@@ -49,6 +67,181 @@ export function fitSize(
   return {
     width: Math.max(1, Math.round(width * scale)),
     height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+export function createRowResizer(
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  filter: FilterName,
+  opaque: boolean,
+): RowResizer {
+  const out = createPixelBuffer(dstW, dstH);
+  const outData = out.data;
+  const horiz = dstW !== srcW ? buildContribs(srcW, dstW, filter) : undefined;
+  const vert = dstH !== srcH ? buildContribs(srcH, dstH, filter) : undefined;
+  const dstRowBytes = dstW * 4;
+
+  // Identity copy (no scaling on either axis)
+  if (horiz === undefined && vert === undefined) {
+    let sy = 0;
+    return {
+      width: dstW,
+      height: dstH,
+      pushRow(srcRow: Uint8Array, offset = 0): void {
+        if (sy >= dstH) {
+          return;
+        }
+        outData.set(srcRow.subarray(offset, offset + dstRowBytes), sy * dstRowBytes);
+        sy += 1;
+      },
+      finish(): PixelBuffer {
+        return out;
+      },
+    };
+  }
+
+  // Horizontal only: stream directly from each source row into the matching output row.
+  if (horiz !== undefined && vert === undefined) {
+    let sy = 0;
+    return {
+      width: dstW,
+      height: dstH,
+      pushRow(srcRow: Uint8Array, offset = 0): void {
+        if (sy >= dstH) {
+          return;
+        }
+        resampleHorizRowU8ToU8(srcRow, offset, dstW, horiz, opaque, outData, sy * dstRowBytes);
+        sy += 1;
+      },
+      finish(): PixelBuffer {
+        return out;
+      },
+    };
+  }
+
+  // Both axes (or vertical only): ring buffer of `vert.maxCount` rows.
+  const v = vert!;
+  const ringRows = Math.max(1, v.maxCount);
+  const acc = new Float32Array(dstRowBytes);
+  const vStarts = v.starts;
+  const vCounts = v.counts;
+  const vWeights = v.weights;
+  const vMax = v.maxCount;
+  let sy = 0;
+  let nextOutY = 0;
+
+  if (horiz !== undefined) {
+    const channels = opaque ? 3 : 4;
+    const ringStride = dstW * channels;
+    const ring = new Float32Array(ringRows * ringStride);
+    const vAcc = new Float32Array(ringStride);
+    const emitReady = (): void => {
+      while (nextOutY < dstH) {
+        const start = vStarts[nextOutY] ?? 0;
+        const count = vCounts[nextOutY] ?? 0;
+        if (start + count > sy) {
+          break;
+        }
+        const wbase = nextOutY * vMax;
+        vAcc.fill(0);
+        for (let k = 0; k < count; k++) {
+          const w = vWeights[wbase + k] ?? 0;
+          const slot = (start + k) % ringRows;
+          const ringOff = slot * ringStride;
+          for (let i = 0; i < ringStride; i++) {
+            vAcc[i] = (vAcc[i] ?? 0) + (ring[ringOff + i] ?? 0) * w;
+          }
+        }
+        if (opaque) {
+          flushAccRowRgb(vAcc, dstW, outData, nextOutY * dstRowBytes);
+        } else {
+          flushAccRow(vAcc, dstW, false, outData, nextOutY * dstRowBytes);
+        }
+        nextOutY += 1;
+      }
+    };
+
+    return {
+      width: dstW,
+      height: dstH,
+      pushRow(srcRow: Uint8Array, offset = 0): void {
+        if (sy >= srcH) {
+          return;
+        }
+        const slot = sy % ringRows;
+        resampleHorizRowU8ToF32(srcRow, offset, dstW, horiz, opaque, ring, slot * ringStride);
+        sy += 1;
+        emitReady();
+      },
+      finish(): PixelBuffer {
+        emitReady();
+        return out;
+      },
+    };
+  }
+
+  // Vertical only: ring buffer of U8 rows (or premultiplied F32 when alpha present).
+  const ringU8 = new Uint8Array(ringRows * dstRowBytes);
+  const emitReadyVert = (): void => {
+    while (nextOutY < dstH) {
+      const start = vStarts[nextOutY] ?? 0;
+      const count = vCounts[nextOutY] ?? 0;
+      if (start + count > sy) {
+        break;
+      }
+      const wbase = nextOutY * vMax;
+      acc.fill(0);
+      if (opaque) {
+        for (let k = 0; k < count; k++) {
+          const w = vWeights[wbase + k] ?? 0;
+          const ringOff = ((start + k) % ringRows) * dstRowBytes;
+          for (let x = 0; x < dstW; x++) {
+            const i = x << 2;
+            acc[i] = (acc[i] ?? 0) + (ringU8[ringOff + i] ?? 0) * w;
+            acc[i + 1] = (acc[i + 1] ?? 0) + (ringU8[ringOff + i + 1] ?? 0) * w;
+            acc[i + 2] = (acc[i + 2] ?? 0) + (ringU8[ringOff + i + 2] ?? 0) * w;
+          }
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const w = vWeights[wbase + k] ?? 0;
+          const ringOff = ((start + k) % ringRows) * dstRowBytes;
+          for (let x = 0; x < dstW; x++) {
+            const i = x << 2;
+            const av = ringU8[ringOff + i + 3] ?? 0;
+            const aw = av * w;
+            acc[i + 3] = (acc[i + 3] ?? 0) + aw;
+            const s = aw * INV_255;
+            acc[i] = (acc[i] ?? 0) + (ringU8[ringOff + i] ?? 0) * s;
+            acc[i + 1] = (acc[i + 1] ?? 0) + (ringU8[ringOff + i + 1] ?? 0) * s;
+            acc[i + 2] = (acc[i + 2] ?? 0) + (ringU8[ringOff + i + 2] ?? 0) * s;
+          }
+        }
+      }
+      flushAccRow(acc, dstW, opaque, outData, nextOutY * dstRowBytes);
+      nextOutY += 1;
+    }
+  };
+
+  return {
+    width: dstW,
+    height: dstH,
+    pushRow(srcRow: Uint8Array, offset = 0): void {
+      if (sy >= srcH) {
+        return;
+      }
+      const slot = sy % ringRows;
+      ringU8.set(srcRow.subarray(offset, offset + dstRowBytes), slot * dstRowBytes);
+      sy += 1;
+      emitReadyVert();
+    },
+    finish(): PixelBuffer {
+      emitReadyVert();
+      return out;
+    },
   };
 }
 
@@ -74,25 +267,12 @@ export function resize(image: PixelBuffer, options: ResizeOptions): PixelBuffer 
   }
 
   const opaque = isFullyOpaque(src);
-  const out = createPixelBuffer(dstW, dstH);
-  const horiz = dstW !== srcW ? buildContribs(srcW, dstW, filter) : undefined;
-  const vert = dstH !== srcH ? buildContribs(srcH, dstH, filter) : undefined;
-
-  if (horiz !== undefined && vert !== undefined) {
-    const mid = new Float32Array(dstW * srcH * 4);
-    resampleHorizU8ToF32(src, srcW, srcH, dstW, horiz, opaque, mid);
-    resampleVertF32ToU8(mid, dstW, dstH, vert, opaque, out.data);
-    return out;
+  const resizer = createRowResizer(srcW, srcH, dstW, dstH, filter, opaque);
+  const srcRowBytes = srcW * 4;
+  for (let y = 0; y < srcH; y++) {
+    resizer.pushRow(src, y * srcRowBytes);
   }
-  if (horiz !== undefined) {
-    resampleHorizU8ToU8(src, srcW, srcH, dstW, horiz, opaque, out.data);
-    return out;
-  }
-  if (vert !== undefined) {
-    resampleVertU8ToU8(src, srcW, dstH, vert, opaque, out.data);
-    return out;
-  }
-  return image;
+  return resizer.finish();
 }
 
 function resolveTarget(
@@ -318,48 +498,56 @@ function storeU8(
   out[di + 3] = a8;
 }
 
-function resampleHorizU8ToF32(
+function flushAccRowRgb(acc: Float32Array, width: number, dst: Uint8Array, dstRow: number): void {
+  for (let x = 0; x < width; x++) {
+    const ai = x * 3;
+    const di = dstRow + (x << 2);
+    dst[di] = roundU8(acc[ai] ?? 0);
+    dst[di + 1] = roundU8(acc[ai + 1] ?? 0);
+    dst[di + 2] = roundU8(acc[ai + 2] ?? 0);
+    dst[di + 3] = 255;
+  }
+}
+
+function flushAccRow(
+  acc: Float32Array,
+  width: number,
+  opaque: boolean,
+  dst: Uint8Array,
+  dstRow: number,
+): void {
+  if (opaque) {
+    for (let x = 0; x < width; x++) {
+      const ai = x << 2;
+      storeU8(dst, dstRow + ai, acc[ai] ?? 0, acc[ai + 1] ?? 0, acc[ai + 2] ?? 0, 255, true);
+    }
+    return;
+  }
+  for (let x = 0; x < width; x++) {
+    const ai = x << 2;
+    storeU8(
+      dst,
+      dstRow + ai,
+      acc[ai] ?? 0,
+      acc[ai + 1] ?? 0,
+      acc[ai + 2] ?? 0,
+      acc[ai + 3] ?? 0,
+      false,
+    );
+  }
+}
+
+function resampleHorizRowU8ToF32(
   src: Uint8Array,
-  srcW: number,
-  srcH: number,
+  srcRow: number,
   dstW: number,
   contrib: Contribs,
   opaque: boolean,
   dst: Float32Array,
+  dstRow: number,
 ): void {
   const { starts, counts, weights, maxCount } = contrib;
-  const srcRowBytes = srcW * 4;
-  const dstRowBytes = dstW * 4;
   if (opaque) {
-    for (let y = 0; y < srcH; y++) {
-      const srcRow = y * srcRowBytes;
-      const dstRow = y * dstRowBytes;
-      for (let x = 0; x < dstW; x++) {
-        const start = starts[x] ?? 0;
-        const count = counts[x] ?? 0;
-        const wbase = x * maxCount;
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        for (let k = 0; k < count; k++) {
-          const w = weights[wbase + k] ?? 0;
-          const si = srcRow + ((start + k) << 2);
-          r += (src[si] ?? 0) * w;
-          g += (src[si + 1] ?? 0) * w;
-          b += (src[si + 2] ?? 0) * w;
-        }
-        const di = dstRow + (x << 2);
-        dst[di] = r;
-        dst[di + 1] = g;
-        dst[di + 2] = b;
-        dst[di + 3] = 255;
-      }
-    }
-    return;
-  }
-  for (let y = 0; y < srcH; y++) {
-    const srcRow = y * srcRowBytes;
-    const dstRow = y * dstRowBytes;
     for (let x = 0; x < dstW; x++) {
       const start = starts[x] ?? 0;
       const count = counts[x] ?? 0;
@@ -367,65 +555,58 @@ function resampleHorizU8ToF32(
       let r = 0;
       let g = 0;
       let b = 0;
-      let a = 0;
       for (let k = 0; k < count; k++) {
         const w = weights[wbase + k] ?? 0;
         const si = srcRow + ((start + k) << 2);
-        const av = src[si + 3] ?? 0;
-        const aw = av * w;
-        a += aw;
-        const s = aw * INV_255;
-        r += (src[si] ?? 0) * s;
-        g += (src[si + 1] ?? 0) * s;
-        b += (src[si + 2] ?? 0) * s;
+        r += (src[si] ?? 0) * w;
+        g += (src[si + 1] ?? 0) * w;
+        b += (src[si + 2] ?? 0) * w;
       }
-      const di = dstRow + (x << 2);
+      const di = dstRow + x * 3;
       dst[di] = r;
       dst[di + 1] = g;
       dst[di + 2] = b;
-      dst[di + 3] = a;
     }
+    return;
+  }
+  for (let x = 0; x < dstW; x++) {
+    const start = starts[x] ?? 0;
+    const count = counts[x] ?? 0;
+    const wbase = x * maxCount;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let a = 0;
+    for (let k = 0; k < count; k++) {
+      const w = weights[wbase + k] ?? 0;
+      const si = srcRow + ((start + k) << 2);
+      const av = src[si + 3] ?? 0;
+      const aw = av * w;
+      a += aw;
+      const s = aw * INV_255;
+      r += (src[si] ?? 0) * s;
+      g += (src[si + 1] ?? 0) * s;
+      b += (src[si + 2] ?? 0) * s;
+    }
+    const di = dstRow + (x << 2);
+    dst[di] = r;
+    dst[di + 1] = g;
+    dst[di + 2] = b;
+    dst[di + 3] = a;
   }
 }
 
-function resampleHorizU8ToU8(
+function resampleHorizRowU8ToU8(
   src: Uint8Array,
-  srcW: number,
-  srcH: number,
+  srcRow: number,
   dstW: number,
   contrib: Contribs,
   opaque: boolean,
   dst: Uint8Array,
+  dstRow: number,
 ): void {
   const { starts, counts, weights, maxCount } = contrib;
-  const srcRowBytes = srcW * 4;
-  const dstRowBytes = dstW * 4;
   if (opaque) {
-    for (let y = 0; y < srcH; y++) {
-      const srcRow = y * srcRowBytes;
-      const dstRow = y * dstRowBytes;
-      for (let x = 0; x < dstW; x++) {
-        const start = starts[x] ?? 0;
-        const count = counts[x] ?? 0;
-        const wbase = x * maxCount;
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        for (let k = 0; k < count; k++) {
-          const w = weights[wbase + k] ?? 0;
-          const si = srcRow + ((start + k) << 2);
-          r += (src[si] ?? 0) * w;
-          g += (src[si + 1] ?? 0) * w;
-          b += (src[si + 2] ?? 0) * w;
-        }
-        storeU8(dst, dstRow + (x << 2), r, g, b, 255, true);
-      }
-    }
-    return;
-  }
-  for (let y = 0; y < srcH; y++) {
-    const srcRow = y * srcRowBytes;
-    const dstRow = y * dstRowBytes;
     for (let x = 0; x < dstW; x++) {
       const start = starts[x] ?? 0;
       const count = counts[x] ?? 0;
@@ -433,129 +614,36 @@ function resampleHorizU8ToU8(
       let r = 0;
       let g = 0;
       let b = 0;
-      let a = 0;
       for (let k = 0; k < count; k++) {
         const w = weights[wbase + k] ?? 0;
         const si = srcRow + ((start + k) << 2);
-        const av = src[si + 3] ?? 0;
-        const aw = av * w;
-        a += aw;
-        const s = aw * INV_255;
-        r += (src[si] ?? 0) * s;
-        g += (src[si + 1] ?? 0) * s;
-        b += (src[si + 2] ?? 0) * s;
+        r += (src[si] ?? 0) * w;
+        g += (src[si + 1] ?? 0) * w;
+        b += (src[si + 2] ?? 0) * w;
       }
-      storeU8(dst, dstRow + (x << 2), r, g, b, a, false);
+      storeU8(dst, dstRow + (x << 2), r, g, b, 255, true);
     }
+    return;
   }
-}
-
-function resampleVertF32ToU8(
-  src: Float32Array,
-  width: number,
-  dstH: number,
-  contrib: Contribs,
-  opaque: boolean,
-  dst: Uint8Array,
-): void {
-  const { starts, counts, weights, maxCount } = contrib;
-  const rowBytes = width * 4;
-  const acc = new Float32Array(rowBytes);
-  for (let y = 0; y < dstH; y++) {
-    const start = starts[y] ?? 0;
-    const count = counts[y] ?? 0;
-    const wbase = y * maxCount;
-    acc.fill(0);
+  for (let x = 0; x < dstW; x++) {
+    const start = starts[x] ?? 0;
+    const count = counts[x] ?? 0;
+    const wbase = x * maxCount;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let a = 0;
     for (let k = 0; k < count; k++) {
       const w = weights[wbase + k] ?? 0;
-      const srcRow = (start + k) * rowBytes;
-      for (let i = 0; i < rowBytes; i++) {
-        acc[i] = (acc[i] ?? 0) + (src[srcRow + i] ?? 0) * w;
-      }
+      const si = srcRow + ((start + k) << 2);
+      const av = src[si + 3] ?? 0;
+      const aw = av * w;
+      a += aw;
+      const s = aw * INV_255;
+      r += (src[si] ?? 0) * s;
+      g += (src[si + 1] ?? 0) * s;
+      b += (src[si + 2] ?? 0) * s;
     }
-    const dstRow = y * rowBytes;
-    if (opaque) {
-      for (let x = 0; x < width; x++) {
-        const ai = x << 2;
-        storeU8(dst, dstRow + ai, acc[ai] ?? 0, acc[ai + 1] ?? 0, acc[ai + 2] ?? 0, 255, true);
-      }
-    } else {
-      for (let x = 0; x < width; x++) {
-        const ai = x << 2;
-        storeU8(
-          dst,
-          dstRow + ai,
-          acc[ai] ?? 0,
-          acc[ai + 1] ?? 0,
-          acc[ai + 2] ?? 0,
-          acc[ai + 3] ?? 0,
-          false,
-        );
-      }
-    }
-  }
-}
-
-function resampleVertU8ToU8(
-  src: Uint8Array,
-  width: number,
-  dstH: number,
-  contrib: Contribs,
-  opaque: boolean,
-  dst: Uint8Array,
-): void {
-  const { starts, counts, weights, maxCount } = contrib;
-  const rowBytes = width * 4;
-  const acc = new Float32Array(rowBytes);
-  for (let y = 0; y < dstH; y++) {
-    const start = starts[y] ?? 0;
-    const count = counts[y] ?? 0;
-    const wbase = y * maxCount;
-    acc.fill(0);
-    if (opaque) {
-      for (let k = 0; k < count; k++) {
-        const w = weights[wbase + k] ?? 0;
-        const srcRow = (start + k) * rowBytes;
-        for (let x = 0; x < width; x++) {
-          const i = x << 2;
-          acc[i] = (acc[i] ?? 0) + (src[srcRow + i] ?? 0) * w;
-          acc[i + 1] = (acc[i + 1] ?? 0) + (src[srcRow + i + 1] ?? 0) * w;
-          acc[i + 2] = (acc[i + 2] ?? 0) + (src[srcRow + i + 2] ?? 0) * w;
-        }
-      }
-      const dstRow = y * rowBytes;
-      for (let x = 0; x < width; x++) {
-        const ai = x << 2;
-        storeU8(dst, dstRow + ai, acc[ai] ?? 0, acc[ai + 1] ?? 0, acc[ai + 2] ?? 0, 255, true);
-      }
-      continue;
-    }
-    for (let k = 0; k < count; k++) {
-      const w = weights[wbase + k] ?? 0;
-      const srcRow = (start + k) * rowBytes;
-      for (let x = 0; x < width; x++) {
-        const i = x << 2;
-        const av = src[srcRow + i + 3] ?? 0;
-        const aw = av * w;
-        acc[i + 3] = (acc[i + 3] ?? 0) + aw;
-        const s = aw * INV_255;
-        acc[i] = (acc[i] ?? 0) + (src[srcRow + i] ?? 0) * s;
-        acc[i + 1] = (acc[i + 1] ?? 0) + (src[srcRow + i + 1] ?? 0) * s;
-        acc[i + 2] = (acc[i + 2] ?? 0) + (src[srcRow + i + 2] ?? 0) * s;
-      }
-    }
-    const dstRow = y * rowBytes;
-    for (let x = 0; x < width; x++) {
-      const ai = x << 2;
-      storeU8(
-        dst,
-        dstRow + ai,
-        acc[ai] ?? 0,
-        acc[ai + 1] ?? 0,
-        acc[ai + 2] ?? 0,
-        acc[ai + 3] ?? 0,
-        false,
-      );
-    }
+    storeU8(dst, dstRow + (x << 2), r, g, b, a, false);
   }
 }

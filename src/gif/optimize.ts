@@ -74,6 +74,9 @@ export function stripGifMetadata(bytes: Uint8Array): Uint8Array {
   let pos = 13;
   if ((packed & 0x80) !== 0) {
     pos += 3 * (1 << ((packed & 7) + 1));
+    if (pos > bytes.length) {
+      throw gifError("truncated global color table");
+    }
   }
   const parts: Uint8Array[] = [bytes.subarray(0, pos)];
   let removed = false;
@@ -83,6 +86,11 @@ export function stripGifMetadata(bytes: Uint8Array): Uint8Array {
       break; // no trailer: decoders (and decodeGif) stop at end of data too
     }
     const start = pos;
+    if (introducer === 0x00) {
+      parts.push(bytes.subarray(start, start + 1));
+      pos += 1;
+      continue;
+    }
     if (introducer === 0x3b) {
       parts.push(bytes.subarray(start, start + 1));
       if (start + 1 < bytes.length) {
@@ -98,6 +106,12 @@ export function stripGifMetadata(bytes: Uint8Array): Uint8Array {
       pos += 10;
       if ((localPacked & 0x80) !== 0) {
         pos += 3 * (1 << ((localPacked & 7) + 1));
+        if (pos > bytes.length) {
+          throw gifError("truncated local color table");
+        }
+      }
+      if (pos >= bytes.length) {
+        throw gifError("truncated image data");
       }
       pos = skipSubBlocks(bytes, pos + 1);
       parts.push(bytes.subarray(start, pos));
@@ -149,6 +163,9 @@ function skipSubBlocks(bytes: Uint8Array, start: number): number {
     pos += 1;
     if (n === 0) {
       return pos;
+    }
+    if (pos + n > bytes.length) {
+      throw gifError("truncated sub-block");
     }
     pos += n;
   }

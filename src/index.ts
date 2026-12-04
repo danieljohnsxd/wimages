@@ -8,10 +8,12 @@
 export {
   decodeImage,
   optimizeImage,
+  probeImage,
   readImageMetadata,
   shrinkImage,
   sniffImageFormat,
   type ImageFormat,
+  type ImageProbe,
   type OptimizeOptions,
   type OptimizeResult,
   type ShrinkOptions,
@@ -37,7 +39,7 @@ export {
   type ApngEncodeOptions,
   type ApngFrame,
 } from "./png/apng.ts";
-export { decodeJpeg, type JpegDecodeOptions } from "./jpeg/decode.ts";
+export { decodeJpeg, type JpegDecodeOptions, type JpegDecodeScale } from "./jpeg/decode.ts";
 export { encodeJpeg, type JpegEncodeOptions } from "./jpeg/encode.ts";
 export { transcodeJpeg, type JpegTranscodeOptions } from "./jpeg/transcode.ts";
 export { decodeGif, type GifDecodeResult } from "./gif/decode.ts";

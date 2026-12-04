@@ -1,6 +1,6 @@
-import { adler32 } from "./adler32.ts";
+import { adler32, adler32Update } from "./adler32.ts";
 import { deflateRaw } from "./deflate.ts";
-import { inflateRaw } from "./inflate.ts";
+import { inflateRaw, inflateRawStream } from "./inflate.ts";
 
 function zlibHeader(level: number): Uint8Array {
   const cmf = 0x78;
@@ -16,6 +16,21 @@ function zlibHeader(level: number): Uint8Array {
   const check = (cmf * 256 + flg) % 31;
   flg += (31 - check) % 31;
   return new Uint8Array([cmf, flg]);
+}
+
+function readByteAt(chunks: readonly Uint8Array[], byteIndex: number): number | undefined {
+  let rem = byteIndex;
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
+    if (c === undefined) {
+      continue;
+    }
+    if (rem < c.length) {
+      return c[rem];
+    }
+    rem -= c.length;
+  }
+  return undefined;
 }
 
 /** zlib-wrapped deflate (CMF/FLG + deflate + Adler-32), as required by PNG IDAT. */
@@ -69,4 +84,58 @@ export function zlibInflate(data: Uint8Array, expectedSize = 0, maxOutput?: numb
     throw new Error("zlib Adler-32 mismatch");
   }
   return inflated.output;
+}
+
+/**
+ * Streaming zlib inflate across one or more input chunks (e.g. PNG IDAT slices)
+ * with a fixed 64 KB sliding window and incremental Adler-32 verification.
+ */
+export function zlibInflateStream(
+  chunks: readonly Uint8Array[],
+  onChunk: (buf: Uint8Array, offset: number, length: number) => void,
+  maxOutput?: number,
+): number {
+  let totalLen = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    totalLen += chunks[i]?.length ?? 0;
+  }
+  if (totalLen < 6) {
+    throw new Error("truncated zlib stream");
+  }
+  const cmf = readByteAt(chunks, 0) ?? 0;
+  const flg = readByteAt(chunks, 1) ?? 0;
+  if ((cmf & 0x0f) !== 8) {
+    throw new Error("zlib compression method must be deflate");
+  }
+  if (((cmf << 8) | flg) % 31 !== 0) {
+    throw new Error("zlib header checksum failed");
+  }
+  if ((flg & 0x20) !== 0) {
+    throw new Error("zlib preset dictionary is not supported");
+  }
+
+  let checksum = 1;
+  const res = inflateRawStream(
+    chunks,
+    2,
+    (buf, offset, length) => {
+      checksum = adler32Update(checksum, buf, offset, length);
+      onChunk(buf, offset, length);
+    },
+    maxOutput,
+  );
+
+  const adlerAt = 2 + res.consumed;
+  if (adlerAt + 4 > totalLen) {
+    throw new Error("truncated zlib checksum");
+  }
+  const a0 = readByteAt(chunks, adlerAt) ?? 0;
+  const a1 = readByteAt(chunks, adlerAt + 1) ?? 0;
+  const a2 = readByteAt(chunks, adlerAt + 2) ?? 0;
+  const a3 = readByteAt(chunks, adlerAt + 3) ?? 0;
+  const stored = ((a0 << 24) | (a1 << 16) | (a2 << 8) | a3) >>> 0;
+  if (stored !== checksum) {
+    throw new Error("zlib Adler-32 mismatch");
+  }
+  return res.totalOutput;
 }

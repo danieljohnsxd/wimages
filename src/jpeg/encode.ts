@@ -1,7 +1,7 @@
 import type { ImageMetadata } from "../metadata.ts";
 import type { PixelBuffer } from "../pixels.ts";
 import { ByteWriter } from "./bits.ts";
-import { compositeOnBackground, downsample420Mcu, downsample422Mcu, rgbToYcbcr } from "./color.ts";
+import { downsample420Mcu, downsample422Mcu } from "./color.ts";
 import { fdct8 } from "./dct.ts";
 import { jpegRangeError } from "./error.ts";
 import { writeApp0, writeDqt, writeMarker, writeSof } from "./markers.ts";
@@ -123,12 +123,19 @@ function copyBlock(
   }
 }
 
-function quantizeZigzag(block: Float64Array, quant: Uint8Array, zz: Int32Array): void {
+function quantizeZigzag(block: Float64Array, invQuant: Float64Array, zz: Int32Array): void {
   for (let i = 0; i < 64; i++) {
     const n = ZIGZAG[i] ?? 0;
-    const q = quant[n] ?? 1;
-    zz[i] = roundHalfAway((block[n] ?? 0) / q);
+    zz[i] = roundHalfAway((block[n] ?? 0) * (invQuant[n] ?? 1));
   }
+}
+
+function invertQuantTable(quant: Uint8Array): Float64Array {
+  const inv = new Float64Array(64);
+  for (let i = 0; i < 64; i++) {
+    inv[i] = 1 / (quant[i] ?? 1);
+  }
+  return inv;
 }
 
 function storeBlock(zz: Int32Array, dest: Int16Array, off: number): void {
@@ -148,32 +155,33 @@ function fillMcuSamples(
   crPlane: Float64Array,
 ): void {
   const { width, height, data } = image;
-  const x0 = mx * layout.mcuW;
-  const y0 = my * layout.mcuH;
+  const mcuW = layout.mcuW;
+  const mcuH = layout.mcuH;
+  const x0 = mx * mcuW;
+  const y0 = my * mcuH;
   const [bgR, bgG, bgB] = bg;
-  for (let row = 0; row < layout.mcuH; row++) {
-    let sy = y0 + row;
-    if (sy >= height) {
-      sy = height - 1;
-    }
-    for (let col = 0; col < layout.mcuW; col++) {
-      let sx = x0 + col;
-      if (sx >= width) {
-        sx = width - 1;
-      }
-      const i = (sy * width + sx) * 4;
-      const r0 = data[i] ?? 0;
-      const g0 = data[i + 1] ?? 0;
-      const b0 = data[i + 2] ?? 0;
+  const inv255 = 1 / 255;
+  for (let row = 0; row < mcuH; row++) {
+    const sy = y0 + row < height ? y0 + row : height - 1;
+    const rowBase = sy * width;
+    const dstRow = row * mcuW;
+    for (let col = 0; col < mcuW; col++) {
+      const sx = x0 + col < width ? x0 + col : width - 1;
+      const i = (rowBase + sx) << 2;
+      let r = data[i] ?? 0;
+      let g = data[i + 1] ?? 0;
+      let b = data[i + 2] ?? 0;
       const a = data[i + 3] ?? 255;
-      const r = compositeOnBackground(r0, a, bgR);
-      const g = compositeOnBackground(g0, a, bgG);
-      const b = compositeOnBackground(b0, a, bgB);
-      const c = rgbToYcbcr(r, g, b);
-      const o = row * layout.mcuW + col;
-      yPlane[o] = c.y - 128;
-      cbPlane[o] = c.cb - 128;
-      crPlane[o] = c.cr - 128;
+      if (a !== 255) {
+        const invA = 255 - a;
+        r = (r * a + bgR * invA) * inv255;
+        g = (g * a + bgG * invA) * inv255;
+        b = (b * a + bgB * invA) * inv255;
+      }
+      const o = dstRow + col;
+      yPlane[o] = 0.299 * r + 0.587 * g + 0.114 * b - 128;
+      cbPlane[o] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+      crPlane[o] = 0.5 * r - 0.418688 * g - 0.081312 * b;
     }
   }
 }
@@ -202,6 +210,9 @@ function transformMcus(
   const scratch = new Float64Array(64);
   const zz = new Int32Array(64);
 
+  const invLumQ = invertQuantTable(lumQ);
+  const invChrQ = invertQuantTable(chrQ);
+
   for (let my = 0; my < mcuRows; my++) {
     for (let mx = 0; mx < mcuCols; mx++) {
       fillMcuSamples(image, mx, my, layout, bg, yPlane, cbPlane, crPlane);
@@ -209,7 +220,7 @@ function transformMcus(
         for (let hx = 0; hx < layout.yH; hx++) {
           copyBlock(yPlane, layout.mcuW, hx * 8, vy * 8, scratch);
           fdct8(scratch);
-          quantizeZigzag(scratch, lumQ, zz);
+          quantizeZigzag(scratch, invLumQ, zz);
           visit.y(mx * layout.yH + hx, my * layout.yV + vy, zz);
         }
       }
@@ -217,28 +228,28 @@ function transformMcus(
         downsample420Mcu(cbPlane, layout.mcuW, cb8);
         downsample420Mcu(crPlane, layout.mcuW, cr8);
         fdct8(cb8);
-        quantizeZigzag(cb8, chrQ, zz);
+        quantizeZigzag(cb8, invChrQ, zz);
         visit.cb(mx, my, zz);
         fdct8(cr8);
-        quantizeZigzag(cr8, chrQ, zz);
+        quantizeZigzag(cr8, invChrQ, zz);
         visit.cr(mx, my, zz);
       } else if (layout.chroma === "4:2:2") {
         downsample422Mcu(cbPlane, layout.mcuW, cb8);
         downsample422Mcu(crPlane, layout.mcuW, cr8);
         fdct8(cb8);
-        quantizeZigzag(cb8, chrQ, zz);
+        quantizeZigzag(cb8, invChrQ, zz);
         visit.cb(mx, my, zz);
         fdct8(cr8);
-        quantizeZigzag(cr8, chrQ, zz);
+        quantizeZigzag(cr8, invChrQ, zz);
         visit.cr(mx, my, zz);
       } else {
         copyBlock(cbPlane, layout.mcuW, 0, 0, scratch);
         fdct8(scratch);
-        quantizeZigzag(scratch, chrQ, zz);
+        quantizeZigzag(scratch, invChrQ, zz);
         visit.cb(mx, my, zz);
         copyBlock(crPlane, layout.mcuW, 0, 0, scratch);
         fdct8(scratch);
-        quantizeZigzag(scratch, chrQ, zz);
+        quantizeZigzag(scratch, invChrQ, zz);
         visit.cr(mx, my, zz);
       }
     }

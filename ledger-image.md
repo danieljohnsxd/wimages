@@ -70,12 +70,24 @@ Not a thumbnail generator (call `resize` + `encodeJpeg`), not a HEIC converter (
 | JPEG effort            | no    | nothing to trade — optimal Huffman is always on                            |
 | GIF `dither`           | yes   | on/off, and visible                                                        |
 
-## `decodeImage`
+## `decodeImage` & `probeImage`
 
-Sniffs the container (PNG signature, `FF D8`, `GIF87a`/`GIF89a`) and dispatches. `sniffImageFormat` is exported for content-type validation without decoding. GIF → first frame. Unknown bytes throw.
+Sniffs the container (PNG signature, `FF D8`, `GIF87a`/`GIF89a`) and dispatches. `sniffImageFormat` is exported for content-type validation without decoding. `probeImage(bytes, { maxPixels? })` inspects headers with zero pixel decoding and returns upright `{ format, width, height, animated, orientation }` (skipping PNG `IDAT`/`fdAT` payloads while still reading `acTL` and pre- or post-`IDAT` `eXIf`, and early-exiting GIF after 2 image descriptors) — useful for upload gates and picking `decodeJpeg(..., { scale })` before touching pixels. GIF → first frame in `decodeImage`. Unknown bytes throw.
 
 ## `resize`
 
-Separable two-pass resampling; Lanczos3 with support scaled by the downscale ratio (so a 5× downscale does not alias), `"box"` as the cheap area-average alternative. Premultiplied alpha through the filter (no dark fringes on transparent edges), skipped entirely for opaque images. `Float32` intermediate of the intermediate size only. Never upscales unless asked. 4000×3000 → 2048×1536 in ~330 ms on Node 24.
+Separable two-pass resampling; Lanczos3 with support scaled by the downscale ratio (so a 5× downscale does not alias), `"box"` as the cheap area-average alternative. Premultiplied alpha through the filter (no dark fringes on transparent edges), skipped entirely for opaque images (which store 3 floats/pixel in the ring buffer). Bounded ring buffer of `vert.maxCount` rows (~0.5 MB for 12–21 MP → 2048 px, replacing the old full `dstW × srcH` Float32 intermediate that allocated ~99–123 MB). Never upscales unless asked. 4000×3000 → 2048×1536 in ~260 ms (+18 MB isolated RSS, including the 12 MB output) on Node 24.
 
 Not doing: bicubic/bilinear variants (Lanczos3 downscale is the quality answer, box is the speed answer), rotation/crop (orientation is handled in decode).
+
+## Streaming decode → resize (2026-12)
+
+Before streaming, shrinking a 21 MP (5600×3750) photo allocated the full 84 MB RGBA decode buffer plus intermediate codec planes (63 MB JPEG coeffs + 31 MB planes, or 84 MB inflated PNG) plus the 123 MB Float32 resize intermediate — peaking at +245–277 MB extra RSS and crashing 64 MB Convex / 128 MB Cloudflare Workers isolates.
+
+Now:
+
+- `createRowResizer` (internal) accepts source rows sequentially into the bounded `vert.maxCount` ring buffer.
+- `shrinkImage` peeks JPEG headers (`peekJpegHeader`): if the image already fits `maxSide` and stays JPEG, it goes straight to lossless `transcodeJpeg` without decoding pixels; otherwise it selects the largest DCT scale (`"1/8"`, `"1/4"`, `"1/2"`, or `"1/1"`) whose scaled dimensions stay `>= fileFit`, streams `decodeJpegToRows` directly into `createRowResizer` in file orientation, and applies EXIF orientation on the small resized buffer (Lanczos3 is symmetric, matching decode→orient→resize within ±1 LSB).
+- `shrinkImage` on sequential PNGs larger than `maxSide` streams `decodePngToRows` directly into `createRowResizer` while computing `prefersPng` (alpha, ≤ 256 colors, left-neighbor flatness) in O(1) memory on the fly.
+
+Measured isolated peak extra RSS (`pnpm bench:mem` at 5600×3750): baseline JPEG → 2048: +244.7 MB → **+26.0 MB** (2.27 s → **435 ms**); baseline JPEG → 192 px headshot: **+9.3 MB** (**81 ms**, 90.8 MB total RSS); progressive JPEG → 192 px: **+9.1 MB** (**67 ms**, 87.7 MB total RSS); progressive JPEG → 2048: +277.4 MB → **+86.8 MB** (2.37 s → **719 ms**); sequential PNG → 2048: +276.4 MB → **+40.6 MB** (5.90 s → **1.27 s**).

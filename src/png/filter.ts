@@ -39,22 +39,65 @@ function applyFilter(
   out: Uint8Array,
 ): void {
   const stride = raw.length;
-  for (let i = 0; i < stride; i++) {
-    const x = raw[i] ?? 0;
-    const left = i >= bytesPerPixel ? (raw[i - bytesPerPixel] ?? 0) : 0;
-    const up = prev?.[i] ?? 0;
-    const upLeft = i >= bytesPerPixel ? (prev?.[i - bytesPerPixel] ?? 0) : 0;
-    let predictor = 0;
-    if (type === FILTER_SUB) {
-      predictor = left;
-    } else if (type === FILTER_UP) {
-      predictor = up;
-    } else if (type === FILTER_AVERAGE) {
-      predictor = (left + up) >> 1;
-    } else if (type === FILTER_PAETH) {
-      predictor = paethPredictor(left, up, upLeft);
+  if (type === FILTER_NONE) {
+    out.set(raw);
+    return;
+  }
+  if (type === FILTER_SUB) {
+    for (let i = 0; i < bytesPerPixel && i < stride; i++) {
+      out[i] = raw[i] ?? 0;
     }
-    out[i] = (x - predictor) & 0xff;
+    for (let i = bytesPerPixel; i < stride; i++) {
+      out[i] = ((raw[i] ?? 0) - (raw[i - bytesPerPixel] ?? 0)) & 0xff;
+    }
+    return;
+  }
+  if (type === FILTER_UP) {
+    if (prev === undefined) {
+      out.set(raw);
+      return;
+    }
+    for (let i = 0; i < stride; i++) {
+      out[i] = ((raw[i] ?? 0) - (prev[i] ?? 0)) & 0xff;
+    }
+    return;
+  }
+  if (type === FILTER_AVERAGE) {
+    if (prev === undefined) {
+      for (let i = 0; i < bytesPerPixel && i < stride; i++) {
+        out[i] = raw[i] ?? 0;
+      }
+      for (let i = bytesPerPixel; i < stride; i++) {
+        out[i] = ((raw[i] ?? 0) - ((raw[i - bytesPerPixel] ?? 0) >> 1)) & 0xff;
+      }
+      return;
+    }
+    for (let i = 0; i < bytesPerPixel && i < stride; i++) {
+      out[i] = ((raw[i] ?? 0) - ((prev[i] ?? 0) >> 1)) & 0xff;
+    }
+    for (let i = bytesPerPixel; i < stride; i++) {
+      out[i] = ((raw[i] ?? 0) - (((raw[i - bytesPerPixel] ?? 0) + (prev[i] ?? 0)) >> 1)) & 0xff;
+    }
+    return;
+  }
+  // FILTER_PAETH
+  if (prev === undefined) {
+    for (let i = 0; i < bytesPerPixel && i < stride; i++) {
+      out[i] = raw[i] ?? 0;
+    }
+    for (let i = bytesPerPixel; i < stride; i++) {
+      out[i] = ((raw[i] ?? 0) - (raw[i - bytesPerPixel] ?? 0)) & 0xff;
+    }
+    return;
+  }
+  for (let i = 0; i < bytesPerPixel && i < stride; i++) {
+    out[i] = ((raw[i] ?? 0) - (prev[i] ?? 0)) & 0xff;
+  }
+  for (let i = bytesPerPixel; i < stride; i++) {
+    const left = raw[i - bytesPerPixel] ?? 0;
+    const up = prev[i] ?? 0;
+    const upLeft = prev[i - bytesPerPixel] ?? 0;
+    out[i] = ((raw[i] ?? 0) - paethPredictor(left, up, upLeft)) & 0xff;
   }
 }
 
@@ -73,7 +116,71 @@ function filterTypeCode(strategy: Exclude<PngFilter, "adaptive">): number {
   }
 }
 
-/** Reconstruct raw scanlines from filter-type + filtered bytes. */
+/**
+ * Reverse one scanline's PNG filter in place (`raw` has length `stride`).
+ * Used by both streaming sequential decode and whole-buffer Adam7 unfiltering.
+ */
+export function unfilterScanline(
+  type: number,
+  raw: Uint8Array,
+  prev: Uint8Array | undefined,
+  stride: number,
+  bytesPerPixel: number,
+): void {
+  if (type === FILTER_NONE) {
+    return;
+  }
+  if (type === FILTER_SUB) {
+    for (let i = bytesPerPixel; i < stride; i++) {
+      raw[i] = ((raw[i] ?? 0) + (raw[i - bytesPerPixel] ?? 0)) & 0xff;
+    }
+    return;
+  }
+  if (type === FILTER_UP) {
+    if (prev === undefined) {
+      return;
+    }
+    for (let i = 0; i < stride; i++) {
+      raw[i] = ((raw[i] ?? 0) + (prev[i] ?? 0)) & 0xff;
+    }
+    return;
+  }
+  if (type === FILTER_AVERAGE) {
+    if (prev === undefined) {
+      for (let i = bytesPerPixel; i < stride; i++) {
+        raw[i] = ((raw[i] ?? 0) + ((raw[i - bytesPerPixel] ?? 0) >> 1)) & 0xff;
+      }
+      return;
+    }
+    for (let i = 0; i < bytesPerPixel && i < stride; i++) {
+      raw[i] = ((raw[i] ?? 0) + ((prev[i] ?? 0) >> 1)) & 0xff;
+    }
+    for (let i = bytesPerPixel; i < stride; i++) {
+      raw[i] = ((raw[i] ?? 0) + (((raw[i - bytesPerPixel] ?? 0) + (prev[i] ?? 0)) >> 1)) & 0xff;
+    }
+    return;
+  }
+  if (type === FILTER_PAETH) {
+    if (prev === undefined) {
+      for (let i = bytesPerPixel; i < stride; i++) {
+        raw[i] = ((raw[i] ?? 0) + (raw[i - bytesPerPixel] ?? 0)) & 0xff;
+      }
+      return;
+    }
+    for (let i = 0; i < bytesPerPixel && i < stride; i++) {
+      raw[i] = ((raw[i] ?? 0) + (prev[i] ?? 0)) & 0xff;
+    }
+    for (let i = bytesPerPixel; i < stride; i++) {
+      const left = raw[i - bytesPerPixel] ?? 0;
+      const up = prev[i] ?? 0;
+      const upLeft = prev[i - bytesPerPixel] ?? 0;
+      raw[i] = ((raw[i] ?? 0) + paethPredictor(left, up, upLeft)) & 0xff;
+    }
+    return;
+  }
+  throw pngError(`unsupported filter type ${type}`);
+}
+
 /**
  * Reverse the per-row filters in place: each row's bytes are overwritten with
  * the raw scanline (the filter-type byte is left as is). Returns one view per
@@ -95,51 +202,38 @@ export function unfilterImage(
   for (let y = 0; y < height; y++) {
     const rowStart = y * rowSize;
     const type = filtered[rowStart] ?? 0;
-    if (type > FILTER_PAETH) {
-      throw pngError(`unsupported filter type ${type}`);
-    }
     const raw = filtered.subarray(rowStart + 1, rowStart + rowSize);
-    if (type !== FILTER_NONE) {
-      for (let i = 0; i < stride; i++) {
-        const left = i >= bytesPerPixel ? (raw[i - bytesPerPixel] ?? 0) : 0;
-        const up = prev?.[i] ?? 0;
-        let predictor = 0;
-        if (type === FILTER_SUB) {
-          predictor = left;
-        } else if (type === FILTER_UP) {
-          predictor = up;
-        } else if (type === FILTER_AVERAGE) {
-          predictor = (left + up) >> 1;
-        } else {
-          const upLeft = i >= bytesPerPixel ? (prev?.[i - bytesPerPixel] ?? 0) : 0;
-          predictor = paethPredictor(left, up, upLeft);
-        }
-        raw[i] = ((raw[i] ?? 0) + predictor) & 0xff;
-      }
-    }
+    unfilterScanline(type, raw, prev, stride, bytesPerPixel);
     lines.push(raw);
     prev = raw;
   }
   return lines;
 }
 
-export function filterImage(
-  lines: readonly Uint8Array[],
+/**
+ * Filter scanlines produced one row at a time via `getRow(y, scratch)`. Keeps
+ * only two row buffers (`prev` + `curr`) instead of materializing all packed
+ * scanlines alongside the filtered output.
+ */
+export function filterRows(
+  height: number,
+  stride: number,
   bytesPerPixel: number,
   strategy: PngFilter,
+  getRow: (y: number, dst: Uint8Array) => Uint8Array,
 ): Uint8Array {
-  const height = lines.length;
   if (height === 0) {
     return new Uint8Array(0);
   }
-  const stride = lines[0]?.length ?? 0;
   const out = new Uint8Array(height * (1 + stride));
+  let bufA = new Uint8Array(stride);
+  let bufB = new Uint8Array(stride);
+  let prev: Uint8Array | undefined;
 
   if (strategy !== "adaptive") {
     const type = filterTypeCode(strategy);
     for (let y = 0; y < height; y++) {
-      const raw = lines[y] ?? new Uint8Array(stride);
-      const prev = y > 0 ? lines[y - 1] : undefined;
+      const raw = getRow(y, bufA);
       const rowStart = y * (1 + stride);
       out[rowStart] = type;
       applyFilter(
@@ -149,6 +243,10 @@ export function filterImage(
         bytesPerPixel,
         out.subarray(rowStart + 1, rowStart + 1 + stride),
       );
+      prev = raw;
+      const tmp = bufA;
+      bufA = bufB;
+      bufB = tmp;
     }
     return out;
   }
@@ -162,12 +260,11 @@ export function filterImage(
   ];
 
   for (let y = 0; y < height; y++) {
-    const raw = lines[y] ?? new Uint8Array(stride);
-    const prev = y > 0 ? lines[y - 1] : undefined;
+    const raw = getRow(y, bufA);
     let bestType = FILTER_NONE;
     let bestScore = Infinity;
     for (let type = FILTER_NONE; type <= FILTER_PAETH; type++) {
-      const scratch = scratches[type] ?? new Uint8Array(stride);
+      const scratch = scratches[type]!;
       applyFilter(type, raw, prev, bytesPerPixel, scratch);
       const score = absDeviationSum(scratch);
       if (score < bestScore) {
@@ -177,8 +274,11 @@ export function filterImage(
     }
     const rowStart = y * (1 + stride);
     out[rowStart] = bestType;
-    const winner = scratches[bestType] ?? new Uint8Array(stride);
-    out.set(winner, rowStart + 1);
+    out.set(scratches[bestType]!, rowStart + 1);
+    prev = raw;
+    const tmp = bufA;
+    bufA = bufB;
+    bufB = tmp;
   }
 
   return out;

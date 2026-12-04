@@ -37,7 +37,7 @@ RGBA → per-MCU: composite(background) → YCbCr → subsample → level shift 
 
 No full-image float planes. Peak extra memory ≈ 2 bytes per sample (the coefficient store) plus MCU scratch. The earlier `Float64Array` Y/Cb/Cr planes (~24 bytes/pixel; +359 MB on a 12 MP photo) were the reason the “Cloudflare Workers” claim did not hold.
 
-DCT: float separable (T.81 A.3.3). Encode/decode invert exactly; integer AAN/LLM can wait. MCU pad = repeat edge. Chroma downsample = box filter.
+DCT: unrolled even/odd float separable (T.81 A.3.3) with DC-only row/column fast paths on IDCT and precomputed inverse quant tables on encode. Encode/decode invert to float precision (`1e-13`). MCU pad = repeat edge. Chroma downsample = box filter.
 
 Bit IO is MSB-first with 0xFF stuffing — do not reuse deflate’s LSB writer.
 
@@ -48,6 +48,7 @@ Bit IO is MSB-first with 0xFF stuffing — do not reuse deflate’s LSB writer.
 | `maxPixels`   | 50 MP     | Image pixels (width × height), checked right after SOF before any allocation; coefficient buffers are allocated at the first SOS (`src/limits.ts`, `src/jpeg/budget.ts`) |
 | `orientation` | `"apply"` | EXIF 0x0112 applied so pixels are upright, like browsers’ `image-orientation: from-image`                                                                                |
 | `upsample`    | `"fancy"` | libjpeg triangle filter for h2v1/h2v2; `"nearest"` replicates                                                                                                            |
+| `scale`       | `"1/1"`   | DCT-domain shrink-on-load (`"1/1"` \| `"1/2"` \| `"1/4"` \| `"1/8"`, matching `djpeg -scale`): 4×4, 2×2, and 1×1 box-averaged IDCTs; skips unused AC frequencies         |
 
 Decoder exposes `decodeJpegCoefficients` (internal) for the transcoder. Supported: baseline SOF0 and progressive SOF2 (DC/AC first + refinement, EOBRUN, successive approximation), any H/V in 1–4, 1 and 3 components, 4 components via Adobe APP14 (transform 0 → inverted CMYK, 2 → YCCK, none → CMYK), restart intervals (DRI/RSTn: byte-align, consume the marker, reset DC predictors and EOBRUN; out-of-order markers tolerated).
 
@@ -55,9 +56,13 @@ Not supported (clean `Error`, never silent corruption): arithmetic coding, lossl
 
 Non-interleaved scans iterate `ceil(compW/8) × ceil(compH/8)`, not the MCU grid. This is the classic progressive bug and the tests pin it at odd sizes.
 
-### Memory
+### Memory & streaming (2026-12)
 
-Baseline decodes block by block into `Uint8Array` component planes at the component’s own resolution. Progressive keeps `Int16` coefficients (2 bytes/sample) until the last scan, then one dequantize + IDCT pass. Color conversion and upsampling stream from the component planes into the RGBA output row by row. The IDCT works on a 64-sample scratch.
+Single-scan baseline JPEGs decode MCU row by MCU row through a 2-MCU-row ring strip per component (~270 KB at 5600 px width), with zero full-image `Int16` coefficient arrays and zero full component planes. Holding 2 MCU rows keeps both vertical neighbors intact across MCU-row boundaries so `"fancy"` triangle upsampling is bit-identical to full-plane decoding. Progressive and multi-scan baseline JPEGs still accumulate `Int16` coefficients (required by the spec) and then stream MCU-row IDCT through the same 2-MCU-row ring strip, eliminating full component planes. `decodeJpegToRows` feeds `shrinkImage` directly into the ring-buffer resizer so a 21 MP baseline JPEG shrinks in ~27 MB extra RSS.
+
+Huffman decoding uses a 9-bit lookup table over a multi-byte reservoir in `BitReader` (rewinding any prefetched whole bytes unambiguously via JPEG's `0xFF 0x00` stuffing rule), and YCbCr↔RGB loops write directly into typed arrays with zero per-pixel object allocation.
+
+Scaled DCT decode (`scale: "1/2" | "1/4" | "1/8"`) uses exact box-averaged 4×4, 2×2, and 1×1 (DC-only) inverse DCTs (`idct4`, `idct2`, `dc * q0 * 0.125`), fast-skips higher-frequency AC symbols in baseline scans (`decodeAcScaled` / `skipAc`), and for progressive `"1/8"` allocates only 1 `Int16` per block while skipping pure-AC scans entirely. At 21 MP (5600×3750), `decodeJpeg(..., { scale: "1/8" })` decodes to 700×469 in ~68 ms and +6 MB extra RSS (+~1 KB gzipped total code).
 
 ### Orientation vs. metadata
 
@@ -80,7 +85,7 @@ How it shares code: there is **one** marker parser — `decodeJpegCoefficients` 
 - Arithmetic / lossless / hierarchical / 12-bit
 - Grayscale _encode_ (3-component only; gray decodes fine)
 - Custom scan scripts / trellis quantization (mozjpeg territory)
-- Streaming / incremental decode (see README “Scope”)
+- Public chunked / `ReadableStream` decode API (internal row streaming powers `decodeJpeg` and `shrinkImage`)
 
 ## Scans and truncation
 
@@ -91,6 +96,12 @@ How it shares code: there is **one** marker parser — `decodeJpegCoefficients` 
 
 - `maxPixels` counted every component sample (and the MCU padding), so 48–50 MP 4:2:0 phone photos and 24 MP 4:4:4 files failed the 50 MP default. It is width × height now, like PNG and GIF. The sample store needs no second budget: each plane is at most the MCU-padded grid, so it is ≤ 4 components × (w + 31) × (h + 31).
 - Scan cap and early stop above.
+
+## Hardening & scaled decode (2026-12)
+
+- **Scaled DCT decode (`scale: "1/1" | "1/2" | "1/4" | "1/8"`):** 4×4 (`idct4`), 2×2 (`idct2`), and DC-only (`1/8`) inverse DCTs match `djpeg -scale` and power `shrinkImage` when shrinking far below source dimensions (e.g., 21 MP → 192 px avatar in ~80 ms / +9 MB). Progressive `1/8` allocates 1 `Int16`/block and skips pure-AC scans (`ss > 0`), which is spec-safe because ITU-T T.81 forbids mixing DC and AC in a progressive scan (`ss === 0` requires `se === 0`, now enforced).
+- **Shared entropy scanner (`skipJpegEntropy`):** One scanner handles `0xFF 0x00` stuffing and `0xFF+ 0xD0..0xD7` fill-padded restart markers for both `decode.ts` and `stripJpegMetadata` (fixing `expected marker` on fill-padded RST markers during lossless metadata stripping).
+- **Strict header checks:** Reject duplicate component IDs in SOF and SOS, invalid DHT class (`tc > 1`) or `nsym > 256`, and cap APP2 ICC segment collection at 255 chunks.
 
 ## Review round (2026-08)
 

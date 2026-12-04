@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createPixelBuffer, encodeJpeg, encodePng } from "../dist/index.js";
+import {
+  createPixelBuffer,
+  decodeImage,
+  encodeJpeg,
+  encodePng,
+  optimizeImage,
+  probeImage,
+  shrinkImage,
+  sniffImageFormat,
+} from "../dist/index.js";
 import * as gifEntry from "../dist/gif.js";
 import * as jpegEntry from "../dist/jpeg.js";
 import * as pngEntry from "../dist/png.js";
@@ -77,4 +86,12 @@ test("gif subpath exports the GIF codec surface", () => {
 
 test("resize subpath exports fitSize and resize", () => {
   assertExports(resizeEntry, ["createPixelBuffer", "fitSize", "resize"], "resize");
+});
+
+test("root entry exports product helpers", () => {
+  assert.equal(typeof sniffImageFormat, "function");
+  assert.equal(typeof probeImage, "function");
+  assert.equal(typeof decodeImage, "function");
+  assert.equal(typeof optimizeImage, "function");
+  assert.equal(typeof shrinkImage, "function");
 });

@@ -145,9 +145,16 @@ src/deflate/{adler32,bits,tables,huffman,lz77,deflate,inflate,zlib}.ts
 - CompressionStream fallback
 - Quantizing to RGB instead of palette
 
-## Decode memory (2026-10)
+## Decode memory & streaming (2026-12)
 
-`unfilterImage` reverses the filters in place in the inflated buffer and hands out row views; it used to copy every row, so a decode peaked at ~3 × the RGBA output (inflated + rows + RGBA). Now ~2 × (8192 × 6144 RGBA: max RSS 667 → 463 MB, 1.9 → 1.0 s).
+Sequential PNGs (`interlace === 0`) now stream directly from IDAT chunk slices (no `concatIdat` copy) through `zlibInflateStream` (64 KB sliding window + incremental Adler-32) and two scanline buffers (`prev` + `curr`, ~45 KB at 5600 px width) into either the output RGBA buffer (`decodePng`) or the ring-buffer resizer (`shrinkImage` via `decodePngToRows`). This removes the full inflated scanline buffer on decode (~130 KB working set instead of 1× output) and lets 21 MP sequential PNGs shrink in ~40 MB extra RSS. Adam7 interlaced PNGs still inflate and unfilter in place (`unfilterImage`).
+
+## Single-pass chunk parsing & hardening (2026-12)
+
+- **One chunk pass:** `optimizeImage` and `shrinkImage` parse PNG chunks once instead of three times (`readMetadata` + `isAnimatedPng` + decode). `parsePngChunks` accepts `onIhdr` (rejecting oversized `IHDR` before CRC-checking megabytes of `IDAT`/`fdAT`), `stopBeforeIdat` (O(1) `isAnimatedPng`), and `skipPixelData` (zero-CRC skip over `IDAT`/`fdAT` for `probeImage` and `readImageMetadata` while still catching post-`IDAT` `eXIf`).
+- **RFC 2083 & RFC 1951 checks:** `parsePngIhdr` validates allowed color-type / bit-depth combinations; APNG rejects `fcTL` chunks exceeding `acTL.numFrames` immediately; `iCCP` inflate cap tightened to 4 MiB; deflate validates `hlit <= 286`, `hdist <= 30`, and rejects oversubscribed Huffman trees (`kraft > 1 << max`).
+
+On encode, `prepareRowPacker` + `filterRows` pack one row at a time into two reusable row buffers instead of materializing all packed scanlines alongside `filtered`, and `lz77Block` / `deflateRaw` reuse one 256 KB flat typed-array workspace (`head`, `prev`, `lits`, `dists`) with O(1) length/distance LUTs and O(316) frequency-based block-size estimation — cutting `encodePng` fast time ~3.2× and strong time ~2.3× with byte-identical output.
 
 ## Review round (2026-08)
 

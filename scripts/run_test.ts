@@ -26,7 +26,10 @@ for (const arg of raw) {
   forwarded.push(arg);
 }
 
-const run = spawnSync(process.execPath, ["--test", ...forwarded, "tests/*_test.ts"], {
+const hasFileArg = forwarded.some((arg) => !arg.startsWith("-") && arg.endsWith(".ts"));
+const targets = hasFileArg ? [] : ["tests/*_test.ts"];
+
+const run = spawnSync(process.execPath, ["--test", ...forwarded, ...targets], {
   stdio: "inherit",
 });
 process.exit(run.status === null ? 1 : run.status);

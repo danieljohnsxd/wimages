@@ -1,10 +1,12 @@
 import { zlibDeflate, zlibInflate } from "../deflate/zlib.ts";
 import type { ImageMetadata } from "../metadata.ts";
-import { concatBytes, createChunk, parsePngChunks } from "./chunk.ts";
+import { concatBytes, createChunk, parsePngChunks, type PngChunk } from "./chunk.ts";
 
 const XMP_KEYWORD = "XML:com.adobe.xmp";
 const ICC_NAME = "ICC profile";
-/** Inflated iCCP / iTXt / zTXt cap: a zip-bomb chunk must not allocate unbounded. */
+/** Inflated iCCP cap (4 MiB): covers RGB and CMYK print profiles while bounding zip bombs. */
+const MAX_ICC = 4 * 1024 * 1024;
+/** Inflated iTXt / zTXt cap: a zip-bomb chunk must not allocate unbounded. */
 const MAX_TEXT = 16 * 1024 * 1024;
 /** Compress iTXt XMP when the packet is at least this many bytes. */
 const XMP_COMPRESS_AT = 4096;
@@ -40,12 +42,12 @@ function nullAt(data: Uint8Array, start: number): number | undefined {
   return undefined;
 }
 
-function inflateAncillary(compressed: Uint8Array): Uint8Array | undefined {
+function inflateAncillary(compressed: Uint8Array, maxBytes: number): Uint8Array | undefined {
   if (compressed.length < 6) {
     return undefined;
   }
   try {
-    return zlibInflate(compressed, 0, MAX_TEXT);
+    return zlibInflate(compressed, 0, maxBytes);
   } catch {
     return undefined;
   }
@@ -101,7 +103,7 @@ function parseIccp(data: Uint8Array): Uint8Array | undefined {
   if (data[nameEnd + 1] !== 0) {
     return undefined;
   }
-  return inflateAncillary(data.subarray(nameEnd + 2));
+  return inflateAncillary(data.subarray(nameEnd + 2), MAX_ICC);
 }
 
 function parseXmpItxt(data: Uint8Array): Uint8Array | undefined {
@@ -126,7 +128,7 @@ function parseXmpItxt(data: Uint8Array): Uint8Array | undefined {
   if (flag === 0) {
     return text;
   }
-  return inflateAncillary(text);
+  return inflateAncillary(text, MAX_TEXT);
 }
 
 function packMetadata(
@@ -148,16 +150,18 @@ function packMetadata(
 }
 
 /**
- * Walks until IEND (parsePngChunks). Ancillary CRC failures are already skipped.
- * Only the first iCCP is inflated (PNG allows one), and XMP is skipped unless
- * asked for: both inflate up to 16 MB.
+ * Walks until IEND (skipping `IDAT`/`fdAT` payloads). Ancillary CRC failures
+ * are skipped. Only the first `iCCP` is inflated (4 MiB cap), and compressed
+ * XMP is skipped unless requested (16 MiB cap).
  */
 export function readPngMetadata(bytes: Uint8Array): ImageMetadata {
   return readPngMetadataFields(bytes, true);
 }
 
-export function readPngMetadataFields(bytes: Uint8Array, includeXmp: boolean): ImageMetadata {
-  const chunks = parsePngChunks(bytes);
+export function readPngMetadataFromChunks(
+  chunks: readonly PngChunk[],
+  includeXmp: boolean,
+): ImageMetadata {
   let exif: Uint8Array | undefined;
   let icc: Uint8Array | undefined;
   let xmp: Uint8Array | undefined;
@@ -175,6 +179,10 @@ export function readPngMetadataFields(bytes: Uint8Array, includeXmp: boolean): I
     }
   }
   return packMetadata(exif, icc, xmp);
+}
+
+export function readPngMetadataFields(bytes: Uint8Array, includeXmp: boolean): ImageMetadata {
+  return readPngMetadataFromChunks(parsePngChunks(bytes, { skipPixelData: true }), includeXmp);
 }
 
 function isXmpItxt(data: Uint8Array): boolean {

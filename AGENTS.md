@@ -60,9 +60,30 @@ Do not raise `target` for APIs we are not committed to calling.
 - **tsdown**: ESM, `target: es2022`, `platform: "neutral"`, minify + `.d.ts`, no sourcemaps (not shipped in the package). Typecheck is oxlint, not a separate `tsc` emit.
 
 ```bash
-pnpm check         # fmt:check + oxlint
+pnpm check          # fmt:check + oxlint (type-aware + TS diagnostics)
 pnpm fmt
-pnpm lint          # type-aware rules + TS diagnostics
-pnpm build         # tsdown → dist/
-pnpm test          # build + node --test
+pnpm lint           # type-aware rules + TS diagnostics
+pnpm build          # tsdown → dist/
+pnpm test           # build + node --test (pass tests/<file>.ts for one file)
+pnpm bench          # 12 MP throughput table (--filter, --runs N, --json, --save, --compare)
+pnpm bench:mem      # isolated subprocess peak RSS at 21 MP & 12 MP
+pnpm bench:mem:check # enforce 21 MP / 12 MP peak memory ceilings
+pnpm bench:check    # perf + 21 MP memory regression guards
 ```
+
+## Cloud environments & hill-climbing
+
+This repo is designed to be hermetic in cloud agent environments (Codex Cloud, Claude Code Cloud Environments / Projects, GitHub Actions):
+
+- **Setup**: `.node-version` pins Node `24`; `CLAUDE.md` imports `@AGENTS.md` so Codex and Claude Code share one source of truth. Run `pnpm install --frozen-lockfile` during environment setup.
+- **No host tool assumptions**: `vendor/` is gitignored and absent in cloud clones. Do not rely on `sips`, `djpeg`, `jpegtran`, or network access in tests or benchmarks — `node:zlib` and embedded fixtures are the only test oracles.
+- **Fast inner loop**:
+  1. Save a baseline for the target hot path:
+     `pnpm build && node --expose-gc scripts/bench.ts --filter jpeg --runs 3 --save /tmp/base.json`
+  2. Edit `src/`, rebuild (`pnpm build`), run the targeted test file (`pnpm test tests/jpeg_decode_test.ts`), and compare:
+     `node --expose-gc scripts/bench.ts --filter jpeg --runs 3 --compare /tmp/base.json`
+  3. Before finishing, run the full gate: `pnpm check && pnpm test && pnpm bench:check`.
+- **Memory invariants (do not regress)**:
+  - `shrinkImage` streams **baseline JPEG** (2-MCU-row ring strip) and **sequential PNG** (64 KB sliding-window inflate + 2 scanline buffers) straight into a bounded ring-buffer resizer (`createRowResizer`). Never re-introduce a full-resolution RGBA buffer or a full `dstW × srcH` Float32 resize intermediate on `shrinkImage`.
+  - 21 MP baseline JPEG and 21 MP sequential PNG `shrinkImage → 2048` must stay well inside 64 MB extra working memory (`pnpm bench:mem:check`), so 21 MP uploads succeed in Cloudflare Workers (128 MB) and Convex isolates (64 MB).
+  - Never trade compression ratio or pixel accuracy for speed without an explicit test and ledger note; verify output byte sizes in `bench.ts` stay equal or smaller.

@@ -84,32 +84,36 @@ type PreparedFrame = {
   delay: number;
 };
 
-/** True when `acTL` appears before `IDAT` and `num_frames > 1`. */
+/** True when `acTL` appears before `IDAT` and `num_frames > 1` in pre-parsed chunks. */
+export function isAnimatedPngChunks(chunks: readonly PngChunk[]): boolean {
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    if (chunk === undefined) {
+      continue;
+    }
+    if (chunk.type === "IDAT") {
+      return false;
+    }
+    if (chunk.type === "acTL") {
+      if (chunk.data.length < 4) {
+        return false;
+      }
+      return readUint32BE(chunk.data, 0) > 1;
+    }
+  }
+  return false;
+}
+
+/** True when `acTL` appears before `IDAT` and `num_frames > 1`. Stops before `IDAT`. */
 export function isAnimatedPng(bytes: Uint8Array): boolean {
   if (!hasPngSignature(bytes)) {
     return false;
   }
   try {
-    const chunks = parsePngChunks(bytes);
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i];
-      if (chunk === undefined) {
-        continue;
-      }
-      if (chunk.type === "IDAT") {
-        return false;
-      }
-      if (chunk.type === "acTL") {
-        if (chunk.data.length < 4) {
-          return false;
-        }
-        return readUint32BE(chunk.data, 0) > 1;
-      }
-    }
+    return isAnimatedPngChunks(parsePngChunks(bytes, { stopBeforeIdat: true }));
   } catch {
     return false;
   }
-  return false;
 }
 
 function orientResult(
@@ -139,9 +143,11 @@ function orientResult(
  * A still PNG returns one frame and `loop: undefined`.
  * eXIf orientation is applied to every composited frame (same as `decodePng`).
  */
-export function decodeApng(bytes: Uint8Array, options?: PngDecodeOptions): ApngDecodeResult {
+export function decodeApngFromChunks(
+  chunks: readonly PngChunk[],
+  options?: PngDecodeOptions,
+): ApngDecodeResult {
   const orientation = resolvePngOrientation(options?.orientation);
-  const chunks = parsePngChunks(bytes);
   const ihdrChunk = chunks[0];
   if (ihdrChunk === undefined || ihdrChunk.type !== "IHDR") {
     throw pngError("must start with a 13-byte IHDR");
@@ -236,6 +242,21 @@ export function decodeApng(bytes: Uint8Array, options?: PngDecodeOptions): ApngD
     chunks,
     orientation,
   );
+}
+
+/**
+ * Decode an APNG to full-canvas RGBA frames, composited with dispose/blend.
+ * A still PNG returns one frame and `loop: undefined`.
+ * eXIf orientation is applied to every composited frame (same as `decodePng`).
+ */
+export function decodeApng(bytes: Uint8Array, options?: PngDecodeOptions): ApngDecodeResult {
+  resolvePngOrientation(options?.orientation);
+  const chunks = parsePngChunks(bytes, {
+    onIhdr: (data) => {
+      checkPngDecodeBudget(parsePngIhdr(data), options?.maxPixels);
+    },
+  });
+  return decodeApngFromChunks(chunks, options);
 }
 
 function resolveLoop(loop: number | undefined): number {
@@ -364,6 +385,11 @@ function parseAnimation(
       continue;
     }
     if (chunk.type === "fcTL") {
+      if (actl !== undefined && frames.length >= actl.numFrames) {
+        throw pngError(
+          `acTL num_frames (${actl.numFrames}) does not match fcTL count (${frames.length + 1})`,
+        );
+      }
       const fctl = parseFctl(chunk.data);
       if (fctl.seq !== expectedSeq) {
         throw pngError(`invalid sequence number (expected ${expectedSeq}, got ${fctl.seq})`);

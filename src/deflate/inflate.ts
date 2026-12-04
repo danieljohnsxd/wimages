@@ -1,26 +1,87 @@
 import { canonicalCodes } from "./huffman.ts";
 import { CL_ORDER, DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA } from "./tables.ts";
 
-class BitReader {
-  private readonly data: Uint8Array;
-  private index = 0;
+const WIN_SIZE = 32768;
+const STREAM_BUF_SIZE = 65536;
+
+class ChunkBitReader {
+  private readonly chunks: readonly Uint8Array[];
+  private readonly startOffset: number;
+  private chunkIdx = 0;
+  private cur: Uint8Array = EMPTY;
+  private curPos = 0;
+  private curLen = 0;
+  private totalBeforeCur = 0;
+  private readonly totalLen: number;
   private acc = 0;
   private bits = 0;
 
-  constructor(data: Uint8Array) {
-    this.data = data;
+  constructor(chunks: readonly Uint8Array[], startOffset = 0) {
+    this.chunks = chunks;
+    this.startOffset = startOffset;
+    let total = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      total += chunks[i]?.length ?? 0;
+    }
+    this.totalLen = total;
+
+    let skip = startOffset;
+    let seen = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i] ?? EMPTY;
+      if (skip < c.length) {
+        this.chunkIdx = i;
+        this.cur = c;
+        this.curPos = skip;
+        this.curLen = c.length;
+        this.totalBeforeCur = seen;
+        return;
+      }
+      skip -= c.length;
+      seen += c.length;
+    }
+    this.chunkIdx = chunks.length;
+    this.cur = EMPTY;
+    this.curPos = 0;
+    this.curLen = 0;
+    this.totalBeforeCur = total;
   }
 
-  /** Bytes consumed, not counting unused bits buffered by Huffman peeks. */
+  /** Bytes consumed relative to `startOffset`, not counting unused peeked bits. */
   get offset(): number {
-    return this.index - (this.bits >> 3);
+    return this.totalBeforeCur + this.curPos - this.startOffset - (this.bits >> 3);
+  }
+
+  private get remainingBytes(): number {
+    return this.totalLen - (this.totalBeforeCur + this.curPos);
+  }
+
+  private advanceChunk(): boolean {
+    while (this.curPos >= this.curLen) {
+      this.totalBeforeCur += this.curLen;
+      this.chunkIdx += 1;
+      if (this.chunkIdx >= this.chunks.length) {
+        this.cur = EMPTY;
+        this.curPos = 0;
+        this.curLen = 0;
+        return false;
+      }
+      const next = this.chunks[this.chunkIdx] ?? EMPTY;
+      this.cur = next;
+      this.curPos = 0;
+      this.curLen = next.length;
+    }
+    return true;
   }
 
   /** Pull real input bytes until `need` bits are buffered, or the input ends. */
   private pull(need: number): void {
-    while (this.bits < need && this.index < this.data.length) {
-      const b = this.data[this.index] ?? 0;
-      this.index += 1;
+    while (this.bits < need) {
+      if (this.curPos >= this.curLen && !this.advanceChunk()) {
+        break;
+      }
+      const b = this.cur[this.curPos] ?? 0;
+      this.curPos += 1;
       this.acc |= b << this.bits;
       this.bits += 8;
     }
@@ -31,7 +92,7 @@ class BitReader {
       return true;
     }
     const need = n - this.bits;
-    return this.data.length - this.index >= (need + 7) >> 3;
+    return this.remainingBytes >= (need + 7) >> 3;
   }
 
   /**
@@ -62,22 +123,68 @@ class BitReader {
   }
 
   alignToByte(): void {
-    this.index = this.offset;
+    const rewind = this.bits >> 3;
+    if (rewind > 0) {
+      let rem = rewind;
+      while (rem > 0) {
+        if (this.curPos >= rem) {
+          this.curPos -= rem;
+          rem = 0;
+        } else {
+          rem -= this.curPos;
+          this.chunkIdx -= 1;
+          if (this.chunkIdx < 0) {
+            this.chunkIdx = 0;
+            this.cur = this.chunks[0] ?? EMPTY;
+            this.curLen = this.cur.length;
+            this.curPos = 0;
+            this.totalBeforeCur = 0;
+            break;
+          }
+          const prev = this.chunks[this.chunkIdx] ?? EMPTY;
+          this.cur = prev;
+          this.curLen = prev.length;
+          this.curPos = prev.length;
+          this.totalBeforeCur -= prev.length;
+        }
+      }
+    }
     this.acc = 0;
     this.bits = 0;
   }
 
   readBytes(n: number): Uint8Array {
     this.alignToByte();
-    const end = this.index + n;
-    if (end > this.data.length) {
+    if (n > this.remainingBytes) {
       throw new Error("truncated deflate stream");
     }
-    const out = this.data.subarray(this.index, end);
-    this.index = end;
+    if (n === 0) {
+      return EMPTY;
+    }
+    if (this.curPos >= this.curLen) {
+      this.advanceChunk();
+    }
+    if (this.curPos + n <= this.curLen) {
+      const out = this.cur.subarray(this.curPos, this.curPos + n);
+      this.curPos += n;
+      return out;
+    }
+    const out = new Uint8Array(n);
+    let written = 0;
+    while (written < n) {
+      if (this.curPos >= this.curLen) {
+        this.advanceChunk();
+      }
+      const take = Math.min(n - written, this.curLen - this.curPos);
+      out.set(this.cur.subarray(this.curPos, this.curPos + take), written);
+      this.curPos += take;
+      written += take;
+    }
     return out;
   }
 }
+
+const EMPTY = new Uint8Array(0);
 
 type HuffDec = {
   readonly max: number;
@@ -86,7 +193,6 @@ type HuffDec = {
 };
 
 function makeDecoder(codeLengths: Uint8Array): HuffDec {
-  const codes = canonicalCodes(codeLengths);
   let max = 0;
   for (let i = 0; i < codeLengths.length; i++) {
     const len = codeLengths[i] ?? 0;
@@ -97,7 +203,19 @@ function makeDecoder(codeLengths: Uint8Array): HuffDec {
   if (max === 0) {
     throw new Error("empty Huffman table");
   }
+  // Reject oversubscribed trees (Kraft sum > 1) before building the lookup table.
   const size = 1 << max;
+  let kraft = 0;
+  for (let i = 0; i < codeLengths.length; i++) {
+    const len = codeLengths[i] ?? 0;
+    if (len > 0) {
+      kraft += 1 << (max - len);
+    }
+  }
+  if (kraft > size) {
+    throw new Error("deflate: oversubscribed Huffman table");
+  }
+  const codes = canonicalCodes(codeLengths);
   const symbols = new Int16Array(size).fill(-1);
   const lengths = new Uint8Array(size);
   for (let sym = 0; sym < codeLengths.length; sym++) {
@@ -115,7 +233,7 @@ function makeDecoder(codeLengths: Uint8Array): HuffDec {
   return { max, symbols, lengths };
 }
 
-function decodeSymbol(r: BitReader, dec: HuffDec): number {
+function decodeSymbol(r: ChunkBitReader, dec: HuffDec): number {
   const peek = r.peek(dec.max);
   const len = dec.lengths[peek] ?? 0;
   const sym = dec.symbols[peek] ?? -1;
@@ -150,7 +268,7 @@ function fixedDistDecoder(): HuffDec {
 const FIXED_LIT = fixedLitDecoder();
 const FIXED_DIST = fixedDistDecoder();
 
-function readCodeLengths(r: BitReader, cl: HuffDec, count: number): Uint8Array {
+function readCodeLengths(r: ChunkBitReader, cl: HuffDec, count: number): Uint8Array {
   const lengths = new Uint8Array(count);
   let i = 0;
   let prev = 0;
@@ -193,9 +311,12 @@ function readCodeLengths(r: BitReader, cl: HuffDec, count: number): Uint8Array {
   return lengths;
 }
 
-function readDynamic(r: BitReader): { readonly lit: HuffDec; readonly dist: HuffDec } {
+function readDynamic(r: ChunkBitReader): { readonly lit: HuffDec; readonly dist: HuffDec } {
   const hlit = r.read(5) + 257;
   const hdist = r.read(5) + 1;
+  if (hlit > 286 || hdist > 30) {
+    throw new Error("deflate: invalid dynamic Huffman counts");
+  }
   const hclen = r.read(4) + 4;
   const clLengths = new Uint8Array(19);
   for (let i = 0; i < hclen; i++) {
@@ -210,7 +331,13 @@ function readDynamic(r: BitReader): { readonly lit: HuffDec; readonly dist: Huff
   };
 }
 
-class Output {
+interface InflateSink {
+  push(b: number): void;
+  append(bytes: Uint8Array): void;
+  copy(distance: number, length: number): void;
+}
+
+class BufferOutput implements InflateSink {
   private buf: Uint8Array;
   private len = 0;
   private readonly max: number | undefined;
@@ -225,10 +352,6 @@ class Output {
       cap = Math.min(cap, this.max);
     }
     this.buf = new Uint8Array(cap);
-  }
-
-  get length(): number {
-    return this.len;
   }
 
   push(b: number): void {
@@ -249,6 +372,11 @@ class Output {
     }
     this.ensure(length);
     let from = this.len - distance;
+    if (distance >= length) {
+      this.buf.copyWithin(this.len, from, from + length);
+      this.len += length;
+      return;
+    }
     for (let i = 0; i < length; i++) {
       this.buf[this.len] = this.buf[from] ?? 0;
       this.len += 1;
@@ -281,9 +409,130 @@ class Output {
   }
 }
 
-function inflateBlock(r: BitReader, out: Output, lit: HuffDec, dist: HuffDec): void {
+/**
+ * Bounded 64 KB sliding-window sink for streaming inflate. Flushes newly
+ * produced bytes to `onChunk` while retaining the trailing 32 KB LZ77 window.
+ */
+class WindowOutput implements InflateSink {
+  private readonly win = new Uint8Array(STREAM_BUF_SIZE);
+  private wpos = 0;
+  private flushed = 0;
+  private total = 0;
+  private readonly max: number | undefined;
+  private readonly onChunk: (buf: Uint8Array, offset: number, length: number) => void;
+
+  constructor(
+    onChunk: (buf: Uint8Array, offset: number, length: number) => void,
+    maxOutput?: number,
+  ) {
+    if (maxOutput !== undefined && (!Number.isFinite(maxOutput) || maxOutput < 0)) {
+      throw new RangeError("deflate: maxOutput must be a non-negative number");
+    }
+    this.max = maxOutput;
+    this.onChunk = onChunk;
+  }
+
+  get totalOutput(): number {
+    return this.total;
+  }
+
+  private checkLimit(extra: number): void {
+    const need = this.total + extra;
+    if (this.max !== undefined && need > this.max) {
+      throw new Error(`deflate: output exceeds maxOutput (${need} > ${this.max})`);
+    }
+  }
+
+  private slide(): void {
+    if (this.wpos > this.flushed) {
+      this.onChunk(this.win, this.flushed, this.wpos - this.flushed);
+      this.flushed = this.wpos;
+    }
+    if (this.wpos > WIN_SIZE) {
+      this.win.copyWithin(0, this.wpos - WIN_SIZE, this.wpos);
+      this.wpos = WIN_SIZE;
+      this.flushed = WIN_SIZE;
+    }
+  }
+
+  push(b: number): void {
+    this.checkLimit(1);
+    if (this.wpos >= STREAM_BUF_SIZE) {
+      this.slide();
+    }
+    this.win[this.wpos] = b;
+    this.wpos += 1;
+    this.total += 1;
+  }
+
+  append(bytes: Uint8Array): void {
+    const n = bytes.length;
+    if (n === 0) {
+      return;
+    }
+    this.checkLimit(n);
+    let off = 0;
+    while (off < n) {
+      if (this.wpos >= STREAM_BUF_SIZE) {
+        this.slide();
+      }
+      const space = STREAM_BUF_SIZE - this.wpos;
+      const take = n - off < space ? n - off : space;
+      this.win.set(bytes.subarray(off, off + take), this.wpos);
+      this.wpos += take;
+      this.total += take;
+      off += take;
+    }
+  }
+
+  copy(distance: number, length: number): void {
+    if (distance < 1 || distance > this.total || distance > this.wpos) {
+      throw new Error("deflate: invalid match distance");
+    }
+    this.checkLimit(length);
+    if (this.wpos + length > STREAM_BUF_SIZE) {
+      this.slide();
+    }
+    let from = this.wpos - distance;
+    if (distance >= length) {
+      this.win.copyWithin(this.wpos, from, from + length);
+      this.wpos += length;
+      this.total += length;
+      return;
+    }
+    for (let i = 0; i < length; i++) {
+      this.win[this.wpos] = this.win[from] ?? 0;
+      this.wpos += 1;
+      from += 1;
+    }
+    this.total += length;
+  }
+
+  finish(): void {
+    if (this.wpos > this.flushed) {
+      this.onChunk(this.win, this.flushed, this.wpos - this.flushed);
+      this.flushed = this.wpos;
+    }
+  }
+}
+
+function inflateBlock(r: ChunkBitReader, out: InflateSink, lit: HuffDec, dist: HuffDec): void {
+  const litMax = lit.max;
+  const litLens = lit.lengths;
+  const litSyms = lit.symbols;
+  const distMax = dist.max;
+  const distLens = dist.lengths;
+  const distSyms = dist.symbols;
+
   for (;;) {
-    const sym = decodeSymbol(r, lit);
+    const lPeek = r.peek(litMax);
+    const lLen = litLens[lPeek] ?? 0;
+    const sym = litSyms[lPeek] ?? -1;
+    if (lLen === 0 || sym < 0) {
+      throw new Error("invalid Huffman code");
+    }
+    r.read(lLen);
+
     if (sym < 256) {
       out.push(sym);
       continue;
@@ -297,27 +546,27 @@ function inflateBlock(r: BitReader, out: Output, lit: HuffDec, dist: HuffDec): v
     if (base === undefined || extraBits === undefined) {
       throw new Error("deflate: invalid length symbol");
     }
-    const length = base + r.read(extraBits);
-    const ds = decodeSymbol(r, dist);
+    const length = extraBits > 0 ? base + r.read(extraBits) : base;
+
+    const dPeek = r.peek(distMax);
+    const dLen = distLens[dPeek] ?? 0;
+    const ds = distSyms[dPeek] ?? -1;
+    if (dLen === 0 || ds < 0) {
+      throw new Error("invalid Huffman code");
+    }
+    r.read(dLen);
+
     const dbase = DIST_BASE[ds];
     const dextra = DIST_EXTRA[ds];
     if (dbase === undefined || dextra === undefined) {
       throw new Error("deflate: invalid distance symbol");
     }
-    const distance = dbase + r.read(dextra);
+    const distance = dextra > 0 ? dbase + r.read(dextra) : dbase;
     out.copy(distance, length);
   }
 }
 
-export type InflateResult = {
-  readonly output: Uint8Array;
-  readonly consumed: number;
-};
-
-/** Raw RFC 1951 inflate (no zlib wrapper). `maxOutput` caps decompressed size. */
-export function inflateRaw(data: Uint8Array, expectedSize = 0, maxOutput?: number): InflateResult {
-  const r = new BitReader(data);
-  const out = new Output(expectedSize, maxOutput);
+function runInflate(r: ChunkBitReader, out: InflateSink): void {
   for (;;) {
     const last = r.read(1) === 1;
     const type = r.read(2);
@@ -341,5 +590,40 @@ export function inflateRaw(data: Uint8Array, expectedSize = 0, maxOutput?: numbe
       break;
     }
   }
+}
+
+export type InflateResult = {
+  readonly output: Uint8Array;
+  readonly consumed: number;
+};
+
+export type InflateStreamResult = {
+  readonly totalOutput: number;
+  readonly consumed: number;
+};
+
+/** Raw RFC 1951 inflate (no zlib wrapper). `maxOutput` caps decompressed size. */
+export function inflateRaw(data: Uint8Array, expectedSize = 0, maxOutput?: number): InflateResult {
+  const r = new ChunkBitReader([data], 0);
+  const out = new BufferOutput(expectedSize, maxOutput);
+  runInflate(r, out);
   return { output: out.finish(), consumed: r.offset };
+}
+
+/**
+ * Streaming raw RFC 1951 inflate across one or more input chunks with a fixed
+ * 64 KB sliding window. `onChunk` receives slices of the internal window —
+ * consume or copy them before returning.
+ */
+export function inflateRawStream(
+  chunks: readonly Uint8Array[],
+  startOffset: number,
+  onChunk: (buf: Uint8Array, offset: number, length: number) => void,
+  maxOutput?: number,
+): InflateStreamResult {
+  const r = new ChunkBitReader(chunks, startOffset);
+  const out = new WindowOutput(onChunk, maxOutput);
+  runInflate(r, out);
+  out.finish();
+  return { totalOutput: out.totalOutput, consumed: r.offset };
 }

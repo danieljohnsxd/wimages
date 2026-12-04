@@ -11,6 +11,9 @@ import {
   DC_LUM_VALS,
 } from "./tables.ts";
 
+const LOOK_BITS = 9;
+const LOOK_SIZE = 1 << LOOK_BITS;
+
 export type HuffmanEncode = {
   readonly codes: Uint16Array;
   readonly sizes: Uint8Array;
@@ -21,6 +24,9 @@ export type HuffmanDecode = {
   readonly maxCode: Int32Array;
   readonly valPtr: Int32Array;
   readonly huffVal: Uint8Array;
+  /** Fast 9-bit lookup table: `lookLen[idx] > 0` gives code length and `lookSym[idx]` the symbol. */
+  readonly lookSym: Uint8Array;
+  readonly lookLen: Uint8Array;
 };
 
 export function buildEncodeTable(bits: Uint8Array, vals: Uint8Array): HuffmanEncode {
@@ -49,6 +55,8 @@ export function buildDecodeTable(bits: Uint8Array, vals: Uint8Array): HuffmanDec
   const minCode = new Int32Array(16);
   const maxCode = new Int32Array(16);
   const valPtr = new Int32Array(16);
+  const lookSym = new Uint8Array(LOOK_SIZE);
+  const lookLen = new Uint8Array(LOOK_SIZE);
   minCode.fill(-1);
   maxCode.fill(-1);
   valPtr.fill(-1);
@@ -56,10 +64,21 @@ export function buildDecodeTable(bits: Uint8Array, vals: Uint8Array): HuffmanDec
   let vi = 0;
   for (let i = 0; i < 16; i++) {
     const n = bits[i] ?? 0;
+    const len = i + 1;
     if (n > 0) {
       minCode[i] = code;
       valPtr[i] = vi;
       for (let j = 0; j < n; j++) {
+        if (len <= LOOK_BITS) {
+          const sym = vals[vi] ?? 0;
+          const shift = LOOK_BITS - len;
+          const base = code << shift;
+          const count = 1 << shift;
+          for (let k = 0; k < count; k++) {
+            lookSym[base + k] = sym;
+            lookLen[base + k] = len;
+          }
+        }
         code += 1;
         vi += 1;
       }
@@ -67,7 +86,7 @@ export function buildDecodeTable(bits: Uint8Array, vals: Uint8Array): HuffmanDec
     }
     code <<= 1;
   }
-  return { minCode, maxCode, valPtr, huffVal: vals };
+  return { minCode, maxCode, valPtr, huffVal: vals, lookSym, lookLen };
 }
 
 export const DC_LUM_ENCODE = buildEncodeTable(DC_LUM_BITS, DC_LUM_VALS);
@@ -119,13 +138,10 @@ export function encodeDc(w: BitWriter, table: HuffmanEncode, diff: number): void
   const size = bitSize(v < 0 ? -v : v);
   const huffSize = table.sizes[size] ?? 0;
   const huffCode = table.codes[size] ?? 0;
-  if (size !== 0 && huffSize === 0) {
+  if (huffSize === 0) {
     throw jpegError("DC Huffman size missing from table");
   }
   if (size === 0) {
-    if (huffSize === 0) {
-      throw jpegError("DC Huffman size missing from table");
-    }
     w.writeBits(huffCode, huffSize);
     return;
   }
@@ -160,9 +176,10 @@ export function encodeAc(w: BitWriter, table: HuffmanEncode, zz: Int32Array): vo
   }
 }
 
-export function decodeSymbol(r: BitReader, table: HuffmanDecode): number {
-  let code = r.readBit();
-  for (let i = 0; i < 16; i++) {
+function decodeSymbolSlow(r: BitReader, table: HuffmanDecode): number {
+  let code = r.readBits(LOOK_BITS);
+  for (let i = LOOK_BITS; i < 16; i++) {
+    code = (code << 1) | r.readBit();
     const max = table.maxCode[i] ?? -1;
     if (max !== -1 && code <= max) {
       const min = table.minCode[i] ?? 0;
@@ -174,12 +191,18 @@ export function decodeSymbol(r: BitReader, table: HuffmanDecode): number {
       }
       return sym;
     }
-    if (i === 15) {
-      break;
-    }
-    code = (code << 1) | r.readBit();
   }
   throw jpegError("invalid Huffman code");
+}
+
+export function decodeSymbol(r: BitReader, table: HuffmanDecode): number {
+  const peek = r.peekBits(LOOK_BITS);
+  const len = table.lookLen[peek] ?? 0;
+  if (len > 0) {
+    r.consumeBits(len);
+    return table.lookSym[peek] ?? 0;
+  }
+  return decodeSymbolSlow(r, table);
 }
 
 export function decodeDc(r: BitReader, table: HuffmanDecode, pred: number): number {
@@ -192,9 +215,29 @@ export function decodeDc(r: BitReader, table: HuffmanDecode, pred: number): numb
 }
 
 export function decodeAc(r: BitReader, table: HuffmanDecode, zz: Int32Array): void {
+  decodeAcScaled(r, table, zz, 63);
+}
+
+/** Decode AC coefficients up to zigzag index `maxZigzag`, fast-skipping higher frequencies. */
+export function decodeAcScaled(
+  r: BitReader,
+  table: HuffmanDecode,
+  zz: Int32Array,
+  maxZigzag: number,
+): void {
+  const lookLen = table.lookLen;
+  const lookSym = table.lookSym;
   let k = 1;
   while (k < 64) {
-    const rs = decodeSymbol(r, table);
+    const peek = r.peekBits(LOOK_BITS);
+    const len = lookLen[peek] ?? 0;
+    let rs: number;
+    if (len > 0) {
+      r.consumeBits(len);
+      rs = lookSym[peek] ?? 0;
+    } else {
+      rs = decodeSymbolSlow(r, table);
+    }
     const run = rs >> 4;
     const size = rs & 0x0f;
     if (size === 0) {
@@ -205,13 +248,53 @@ export function decodeAc(r: BitReader, table: HuffmanDecode, zz: Int32Array): vo
         }
         continue;
       }
-      break;
+      return;
     }
     k += run;
     if (k >= 64) {
       throw jpegError("AC coefficient overrun");
     }
-    zz[k] = extendBits(r.readBits(size), size);
+    if (k <= maxZigzag) {
+      zz[k] = extendBits(r.readBits(size), size);
+    } else {
+      r.consumeBits(size);
+    }
+    k += 1;
+  }
+}
+
+/** Fast-skip all AC coefficients in a block (used by 1/8 DC-only scaled decode). */
+export function skipAc(r: BitReader, table: HuffmanDecode): void {
+  const lookLen = table.lookLen;
+  const lookSym = table.lookSym;
+  let k = 1;
+  while (k < 64) {
+    const peek = r.peekBits(LOOK_BITS);
+    const len = lookLen[peek] ?? 0;
+    let rs: number;
+    if (len > 0) {
+      r.consumeBits(len);
+      rs = lookSym[peek] ?? 0;
+    } else {
+      rs = decodeSymbolSlow(r, table);
+    }
+    const run = rs >> 4;
+    const size = rs & 0x0f;
+    if (size === 0) {
+      if (run === 15) {
+        k += 16;
+        if (k > 64) {
+          throw jpegError("AC coefficient overrun");
+        }
+        continue;
+      }
+      return;
+    }
+    k += run;
+    if (k >= 64) {
+      throw jpegError("AC coefficient overrun");
+    }
+    r.consumeBits(size);
     k += 1;
   }
 }

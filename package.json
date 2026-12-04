@@ -71,6 +71,8 @@
   "scripts": {
     "bench": "pnpm run build && node --expose-gc scripts/bench.ts",
     "bench:check": "pnpm run build && node scripts/bench_check.ts",
+    "bench:mem": "pnpm run build && node scripts/bench_mem.ts",
+    "bench:mem:check": "pnpm run build && node scripts/bench_mem.ts --check",
     "build": "tsdown",
     "check": "pnpm run fmt:check && pnpm run lint",
     "check-types": "pnpm run lint",

@@ -57,7 +57,24 @@ function isAncillaryChunkType(firstByte: number): boolean {
   return (firstByte & 0x20) !== 0;
 }
 
-export function parsePngChunks(bytes: Uint8Array): PngChunk[] {
+/**
+ * Parse PNG chunks up to `IEND`. When `onIhdr` is provided it is invoked
+ * immediately after the first chunk (if `IHDR`), allowing callers to reject
+ * oversized dimensions before CRC-checking megabytes of `IDAT` / `fdAT` chunks.
+ * When `stopBeforeIdat` is true, stops right before the first `IDAT` without
+ * CRC-checking `IDAT` or later chunks (used by `isAnimatedPng`).
+ * When `skipPixelData` is true, jumps past `IDAT` and `fdAT` payloads without
+ * computing their CRCs while still reading ancillary chunks after `IDAT`
+ * (used by `probeImage` and `readPngMetadata`).
+ */
+export function parsePngChunks(
+  bytes: Uint8Array,
+  options?: {
+    readonly onIhdr?: (data: Uint8Array) => void;
+    readonly stopBeforeIdat?: boolean;
+    readonly skipPixelData?: boolean;
+  },
+): PngChunk[] {
   if (!hasPngSignature(bytes)) {
     throw pngError("invalid signature");
   }
@@ -82,6 +99,13 @@ export function parsePngChunks(bytes: Uint8Array): PngChunk[] {
       throw pngRangeError("truncated chunk");
     }
     const type = String.fromCharCode(t0, t1, t2, t3);
+    if (options?.stopBeforeIdat === true && type === "IDAT") {
+      return chunks;
+    }
+    if (options?.skipPixelData === true && (type === "IDAT" || type === "fdAT")) {
+      offset = dataEnd + 4;
+      continue;
+    }
     const expectedCrc = readUint32BE(bytes, dataEnd);
     const actualCrc = crc32(bytes, typeStart, dataEnd);
     const crcOk = actualCrc === expectedCrc;
@@ -90,7 +114,11 @@ export function parsePngChunks(bytes: Uint8Array): PngChunk[] {
     }
     // Bad CRC on ancillary (tEXt, tRNS, gAMA, …): skip, matching libpng/browsers.
     if (crcOk) {
-      chunks.push({ type, data: bytes.subarray(dataStart, dataEnd) });
+      const data = bytes.subarray(dataStart, dataEnd);
+      if (chunks.length === 0 && type === "IHDR" && options?.onIhdr !== undefined) {
+        options.onIhdr(data);
+      }
+      chunks.push({ type, data });
     }
     offset = dataEnd + 4;
     if (type === "IEND") {

@@ -4,9 +4,9 @@ import type { PixelBuffer } from "../pixels.ts";
 import { concatBytes, createChunk, PNG_SIGNATURE, writeUint32BE } from "./chunk.ts";
 import { analyzeRgba, type ColorAnalysis, type PngColorKind } from "./color.ts";
 import { pngRangeError } from "./error.ts";
-import { filterImage } from "./filter.ts";
+import { filterRows } from "./filter.ts";
 import { pngMetadataChunks } from "./metadata.ts";
-import { packScanlines } from "./pack.ts";
+import { prepareRowPacker } from "./pack.ts";
 import { quantizeToPalette } from "./quantize.ts";
 
 export type PngEncodeOptions = {
@@ -101,8 +101,8 @@ export function encodePngPayload(
   effort: NonNullable<PngEncodeOptions["effort"]>,
 ): PngPayload {
   const { level, filter } = effortConfig(effort);
-  const packed = packScanlines(data, width, height, analysis);
-  const filtered = filterImage(packed.lines, packed.bytesPerPixel, filter);
+  const packed = prepareRowPacker(data, width, height, analysis);
+  const filtered = filterRows(height, packed.stride, packed.bytesPerPixel, filter, packed.getRow);
   const compressed = zlibDeflate(filtered, level);
   return {
     compressed,

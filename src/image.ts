@@ -9,7 +9,12 @@
 import { decodeGif, type GifDecodeResult } from "./gif/decode.ts";
 import { encodeGif, type GifEncodeOptions, type GifFrame } from "./gif/encode.ts";
 import { rewriteGif, stripGifMetadata } from "./gif/optimize.ts";
-import { decodeJpeg } from "./jpeg/decode.ts";
+import {
+  decodeJpeg,
+  decodeJpegToRows,
+  peekJpegHeader,
+  type JpegDecodeScale,
+} from "./jpeg/decode.ts";
 import type { JpegEncodeOptions } from "./jpeg/encode.ts";
 import { encodeJpeg } from "./jpeg/encode.ts";
 import { applyOrientation, buildExifOrientationPayload } from "./jpeg/exif.ts";
@@ -27,13 +32,44 @@ import {
 } from "./png/chunk.ts";
 import { rgbaKey } from "./png/color.ts";
 import { quantizeToPalette } from "./png/quantize.ts";
-import { decodePng, type PngDecodeOptions } from "./png/decode.ts";
+import {
+  decodePng,
+  decodePngChunksToRows,
+  decodePngFromChunks,
+  parsePngIhdr,
+  checkPngDecodeBudget,
+  type PngDecodeOptions,
+} from "./png/decode.ts";
 import { encodePng, type PngEncodeOptions } from "./png/encode.ts";
-import { decodeApng, encodeApng, isAnimatedPng, type ApngFrame } from "./png/apng.ts";
-import { pngMetadataChunks, readPngMetadataFields, stripPngMetadata } from "./png/metadata.ts";
-import { fitSize, resize } from "./resize.ts";
+import {
+  decodeApngFromChunks,
+  encodeApng,
+  isAnimatedPng,
+  isAnimatedPngChunks,
+  type ApngFrame,
+} from "./png/apng.ts";
+import {
+  pngMetadataChunks,
+  readPngMetadataFields,
+  readPngMetadataFromChunks,
+  stripPngMetadata,
+} from "./png/metadata.ts";
+import type { PngChunk } from "./png/chunk.ts";
+import { createRowResizer, fitSize, resize, type RowResizer } from "./resize.ts";
 
 export type ImageFormat = "png" | "jpeg" | "gif";
+
+export type ImageProbe = {
+  readonly format: ImageFormat;
+  /** Upright display width (EXIF orientation 5–8 swaps stored width/height). */
+  readonly width: number;
+  /** Upright display height. */
+  readonly height: number;
+  /** True for multi-frame GIF or APNG. */
+  readonly animated: boolean;
+  /** EXIF orientation 1–8 (1 when absent). */
+  readonly orientation: number;
+};
 
 export type ShrinkFormat = "auto" | "keep" | "jpeg" | "png" | "gif";
 
@@ -174,6 +210,71 @@ export function sniffImageFormat(bytes: Uint8Array): ImageFormat | null {
 }
 
 /**
+ * Inspect format, upright display dimensions, animation flag, and EXIF
+ * orientation from headers alone (zero pixel decode or raster allocation).
+ * Enforces `maxPixels` on the declared dimensions.
+ */
+export function probeImage(bytes: Uint8Array, options?: DecodeLimits): ImageProbe {
+  validateDecodeLimits("probeImage", options);
+  const format = requireFormat(bytes, "probeImage");
+
+  if (format === "jpeg") {
+    const h = peekJpegHeader(bytes, options?.maxPixels);
+    const swap = h.orientation >= 5 && h.orientation <= 8;
+    return {
+      format: "jpeg",
+      width: swap ? h.height : h.width,
+      height: swap ? h.width : h.height,
+      animated: false,
+      orientation: h.orientation,
+    };
+  }
+
+  if (format === "png") {
+    const chunks = parsePngChunks(bytes, {
+      skipPixelData: true,
+      onIhdr: (data) => {
+        checkPngDecodeBudget(parsePngIhdr(data), options?.maxPixels);
+      },
+    });
+    const ihdr = chunks[0];
+    if (ihdr === undefined || ihdr.type !== "IHDR") {
+      throw namedError("probeImage", "PNG must start with a 13-byte IHDR");
+    }
+    const h = parsePngIhdr(ihdr.data);
+    let orientation = 1;
+    for (const c of chunks) {
+      if (c.type === "eXIf") {
+        orientation = exifOrientation(c.data);
+        break;
+      }
+    }
+    const swap = orientation >= 5 && orientation <= 8;
+    return {
+      format: "png",
+      width: swap ? h.height : h.width,
+      height: swap ? h.width : h.height,
+      animated: isAnimatedPngChunks(chunks),
+      orientation,
+    };
+  }
+
+  if (bytes.length < 13) {
+    throw namedError("probeImage", "GIF: truncated header");
+  }
+  const width = (bytes[6] ?? 0) | ((bytes[7] ?? 0) << 8);
+  const height = (bytes[8] ?? 0) | ((bytes[9] ?? 0) << 8);
+  checkDimensions("GIF", width, height, options?.maxPixels);
+  return {
+    format: "gif",
+    width,
+    height,
+    animated: gifHasMultipleImages(bytes),
+    orientation: 1,
+  };
+}
+
+/**
  * Decode PNG / JPEG / GIF into packed RGBA. GIF uses the first frame; APNG uses
  * the first frame (`decodePng`). EXIF / eXIf orientation is applied (upright
  * pixels). `animated` is true for multi-frame GIF / APNG so callers know they
@@ -216,6 +317,39 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
   const format = requireFormat(bytes, "optimizeImage");
   const keepMetadata = options?.keepMetadata === true;
   const limits = decodeOpts(options);
+
+  if (format === "png") {
+    const chunks = parsePngChunks(bytes, {
+      onIhdr: (data) => {
+        const h = parsePngIhdr(data);
+        checkDimensions("PNG", h.width, h.height, options?.maxPixels);
+      },
+    });
+    const rawMeta = readPngMetadataFromChunks(chunks, keepMetadata);
+    const metadata = carriedMetadata(rawMeta, keepMetadata);
+    const orientation = exifOrientation(rawMeta.exif);
+    const finish = (candidate: Uint8Array, out: ImageFormat, animated: boolean): OptimizeResult =>
+      finishOptimize(bytes, candidate, out, animated, keepMetadata, orientation);
+    const animated = isAnimatedPngChunks(chunks);
+    const ihdr = chunks[0];
+    if (ihdr !== undefined && ihdr.type === "IHDR") {
+      const header = parsePngIhdr(ihdr.data);
+      if (header.bitDepth === 16) {
+        // An 8-bit re-encode would not be lossless; only metadata can go.
+        return finish(bytes, "png", animated);
+      }
+    }
+    const pngMeta = withOrientationTag(metadata, orientation);
+    const pngIgnore = pngIgnoreOrientation(options);
+    if (animated) {
+      const decoded = decodeApngFromChunks(chunks, pngIgnore);
+      const encoded = writeApng(decoded.frames, decoded.delays, decoded.loop, pngMeta);
+      return finish(encoded, "png", decoded.frames.length > 1);
+    }
+    const image = decodePngFromChunks(chunks, pngIgnore);
+    return finish(encodePng(image, pngEncodeOptions(pngMeta)), "png", false);
+  }
+
   const rawMeta = readMetadata(bytes, limits, keepMetadata);
   const metadata = carriedMetadata(rawMeta, keepMetadata);
   const orientation = exifOrientation(rawMeta.exif);
@@ -226,36 +360,13 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
     return finish(transcodeJpeg(bytes, jpegTranscodeOptions(options, metadata)), "jpeg", false);
   }
 
-  if (format === "gif") {
-    const out = finish(rewriteGif(bytes, limits), "gif", false);
-    return {
-      bytes: out.bytes,
-      format: "gif",
-      animated: gifImageCount(out.bytes) > 1,
-      changed: out.changed,
-    };
-  }
-
-  const header = peekPngIhdr(bytes);
-  if (header !== undefined) {
-    checkDimensions("PNG", header.width, header.height, options?.maxPixels);
-    if (header.bitDepth === 16) {
-      // An 8-bit re-encode would not be lossless; only metadata can go.
-      return finish(bytes, "png", isAnimatedPng(bytes));
-    }
-  }
-
-  const pngMeta = withOrientationTag(metadata, orientation);
-  const pngIgnore = pngIgnoreOrientation(options);
-
-  if (isAnimatedPng(bytes)) {
-    const decoded = decodeApng(bytes, pngIgnore);
-    const encoded = writeApng(decoded.frames, decoded.delays, decoded.loop, pngMeta);
-    return finish(encoded, "png", decoded.frames.length > 1);
-  }
-
-  const image = decodePng(bytes, pngIgnore);
-  return finish(encodePng(image, pngEncodeOptions(pngMeta)), "png", false);
+  const out = finish(rewriteGif(bytes, limits), "gif", false);
+  return {
+    bytes: out.bytes,
+    format: "gif",
+    animated: gifHasMultipleImages(out.bytes),
+    changed: out.changed,
+  };
 }
 
 /**
@@ -280,10 +391,55 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
   }
   const quality = requireJpegQuality("shrinkImage", options?.quality);
   const keepMetadata = options?.keepMetadata === true;
+  const inputFormat = requireFormat(bytes, "shrinkImage");
+
+  if (inputFormat === "png") {
+    const chunks = parsePngChunks(bytes, {
+      onIhdr: (data) => {
+        checkPngDecodeBudget(parsePngIhdr(data), options?.maxPixels);
+      },
+    });
+    const rawMeta = readPngMetadataFromChunks(chunks, keepMetadata);
+    const metadata = carriedMetadata(rawMeta, keepMetadata);
+    const orientation = exifOrientation(rawMeta.exif);
+    const ctx: ShrinkContext = {
+      formatOpt,
+      quality,
+      maxSide,
+      maxBytes,
+      maxPixels: options?.maxPixels,
+      metadata,
+      orientation,
+      skipLossless: false,
+    };
+    if (isAnimatedPngChunks(chunks)) {
+      const fileOrder = decodeApngFromChunks(chunks, pngIgnoreOrientation(options));
+      const still = displayFrame(fileOrder.frames[0], orientation, "APNG has no frames");
+      return shrinkDecoded(
+        bytes,
+        inputFormat,
+        still,
+        animationFromApng(fileOrder, orientation),
+        ctx,
+      );
+    }
+    const ihdr = chunks[0];
+    const header = ihdr !== undefined && ihdr.type === "IHDR" ? parsePngIhdr(ihdr.data) : undefined;
+    if (header !== undefined && Math.max(header.width, header.height) > ctx.maxSide) {
+      return shrinkPngStreaming(chunks, ctx);
+    }
+    const png16 = header?.bitDepth === 16;
+    const fileOrder = decodePngFromChunks(chunks, pngIgnoreOrientation(options));
+    const still = applyOrientation(fileOrder, orientation);
+    return shrinkDecoded(bytes, inputFormat, still, undefined, {
+      ...ctx,
+      skipLossless: png16,
+    });
+  }
+
   const rawMeta = readMetadata(bytes, decodeOpts(options), keepMetadata);
   const metadata = carriedMetadata(rawMeta, keepMetadata);
   const orientation = exifOrientation(rawMeta.exif);
-  const inputFormat = requireFormat(bytes, "shrinkImage");
 
   const ctx: ShrinkContext = {
     formatOpt,
@@ -307,24 +463,206 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
     );
   }
 
-  if (inputFormat === "png" && isAnimatedPng(bytes)) {
-    const fileOrder = decodeApng(bytes, pngIgnoreOrientation(options));
-    const still = displayFrame(fileOrder.frames[0], orientation, "APNG has no frames");
-    return shrinkDecoded(bytes, inputFormat, still, animationFromApng(fileOrder, orientation), ctx);
+  return shrinkJpeg(bytes, ctx);
+}
+
+function shrinkPngStreaming(chunks: readonly PngChunk[], ctx: ShrinkContext): ShrinkResult {
+  const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
+  const state: {
+    resizer: RowResizer | undefined;
+    width: number;
+    hasAlpha: boolean;
+    colorsExceeded: boolean;
+    flatnessStep: number;
+    nextSamplePixel: number;
+    equal: number;
+    compared: number;
+  } = {
+    resizer: undefined,
+    width: 0,
+    hasAlpha: false,
+    colorsExceeded: false,
+    flatnessStep: 1,
+    nextSamplePixel: 0,
+    equal: 0,
+    compared: 0,
+  };
+  const seen = ctx.formatOpt === "auto" ? new Set<number>() : undefined;
+
+  decodePngChunksToRows(
+    chunks,
+    limits,
+    (info) => {
+      state.width = info.width;
+      const fileFit = fitSize(info.width, info.height, ctx.maxSide);
+      state.resizer = createRowResizer(
+        info.width,
+        info.height,
+        fileFit.width,
+        fileFit.height,
+        "lanczos3",
+        info.opaque,
+      );
+      const pixelCount = info.width * info.height;
+      state.flatnessStep =
+        pixelCount > FLATNESS_SAMPLE_CAP ? Math.ceil(pixelCount / FLATNESS_SAMPLE_CAP) : 1;
+    },
+    (y, rgbaRow) => {
+      if (seen !== undefined) {
+        if (!state.hasAlpha) {
+          for (let i = 0; i < rgbaRow.length; i += 4) {
+            const a = rgbaRow[i + 3] ?? 0;
+            if (a !== 255) {
+              state.hasAlpha = true;
+              break;
+            }
+            if (!state.colorsExceeded) {
+              seen.add(rgbaKey(rgbaRow[i] ?? 0, rgbaRow[i + 1] ?? 0, rgbaRow[i + 2] ?? 0, a));
+              if (seen.size > 256) {
+                state.colorsExceeded = true;
+              }
+            }
+          }
+        }
+        const rowStartPixel = y * state.width;
+        const rowEndPixel = rowStartPixel + state.width;
+        while (state.nextSamplePixel < rowEndPixel) {
+          const x = state.nextSamplePixel - rowStartPixel;
+          if (x > 0) {
+            const i = x << 2;
+            const left = i - 4;
+            if (
+              rgbaRow[i] === rgbaRow[left] &&
+              rgbaRow[i + 1] === rgbaRow[left + 1] &&
+              rgbaRow[i + 2] === rgbaRow[left + 2] &&
+              rgbaRow[i + 3] === rgbaRow[left + 3]
+            ) {
+              state.equal += 1;
+            }
+            state.compared += 1;
+          }
+          state.nextSamplePixel += state.flatnessStep;
+        }
+      }
+      state.resizer?.pushRow(rgbaRow);
+    },
+  );
+
+  if (state.resizer === undefined) {
+    throw namedError("shrinkImage", "PNG has no image data");
+  }
+  const fitted = applyOrientation(state.resizer.finish(), ctx.orientation);
+  let outFormat: OutputFormat;
+  if (ctx.formatOpt === "jpeg" || ctx.formatOpt === "png" || ctx.formatOpt === "gif") {
+    outFormat = ctx.formatOpt;
+  } else if (ctx.formatOpt === "keep") {
+    outFormat = "png";
+  } else {
+    const stayPng =
+      state.hasAlpha ||
+      !state.colorsExceeded ||
+      (state.compared > 0 && state.equal / state.compared >= GRAPHICS_FLATNESS);
+    outFormat = stayPng ? "png" : "jpeg";
   }
 
-  if (inputFormat === "png") {
-    const png16 = peekPngIhdr(bytes)?.bitDepth === 16;
-    const fileOrder = decodePng(bytes, pngIgnoreOrientation(options));
-    const still = applyOrientation(fileOrder, orientation);
-    return shrinkDecoded(bytes, inputFormat, still, undefined, {
-      ...ctx,
-      skipLossless: png16,
-    });
+  const encoded = encodeStillToBudget(
+    fitted,
+    outFormat,
+    ctx.quality,
+    ctx.maxBytes,
+    bakeOrientation(ctx.metadata),
+  );
+  return {
+    bytes: encoded.bytes,
+    format: outFormat,
+    width: encoded.width,
+    height: encoded.height,
+    animated: false,
+    lossless: false,
+  };
+}
+
+function pickJpegDecodeScale(
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): JpegDecodeScale {
+  if (Math.ceil(srcW / 8) >= dstW && Math.ceil(srcH / 8) >= dstH) {
+    return "1/8";
+  }
+  if (Math.ceil(srcW / 4) >= dstW && Math.ceil(srcH / 4) >= dstH) {
+    return "1/4";
+  }
+  if (Math.ceil(srcW / 2) >= dstW && Math.ceil(srcH / 2) >= dstH) {
+    return "1/2";
+  }
+  return "1/1";
+}
+
+function shrinkJpeg(bytes: Uint8Array, ctx: ShrinkContext): ShrinkResult {
+  const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
+  const header = peekJpegHeader(bytes, ctx.maxPixels);
+  const outFormat: OutputFormat =
+    ctx.formatOpt === "png" || ctx.formatOpt === "gif" ? ctx.formatOpt : "jpeg";
+  const swap = ctx.orientation >= 5 && ctx.orientation <= 8;
+  const displayW = swap ? header.height : header.width;
+  const displayH = swap ? header.width : header.height;
+  const longSide = header.width > header.height ? header.width : header.height;
+
+  if (!ctx.skipLossless && longSide <= ctx.maxSide && outFormat === "jpeg") {
+    const rewritten = transcodeJpeg(bytes, jpegTranscodeOptions(limits, ctx.metadata));
+    if (rewritten.length <= ctx.maxBytes) {
+      return {
+        bytes: rewritten,
+        format: "jpeg",
+        width: displayW,
+        height: displayH,
+        animated: false,
+        lossless: true,
+      };
+    }
   }
 
-  const decoded = decodeImage(bytes, decodeOpts(options));
-  return shrinkDecoded(bytes, decoded.format, decoded.image, undefined, ctx);
+  const fileFit = fitSize(header.width, header.height, ctx.maxSide);
+  const scale = pickJpegDecodeScale(header.width, header.height, fileFit.width, fileFit.height);
+  const state: { resizer: RowResizer | undefined } = { resizer: undefined };
+  decodeJpegToRows(
+    bytes,
+    limits === undefined ? { scale } : { ...limits, scale },
+    (info) => {
+      state.resizer = createRowResizer(
+        info.width,
+        info.height,
+        fileFit.width,
+        fileFit.height,
+        "lanczos3",
+        true,
+      );
+    },
+    (_y, rgbaRow) => {
+      state.resizer?.pushRow(rgbaRow);
+    },
+  );
+  if (state.resizer === undefined) {
+    throw namedError("shrinkImage", "JPEG has no image data");
+  }
+  const fitted = applyOrientation(state.resizer.finish(), ctx.orientation);
+  const encoded = encodeStillToBudget(
+    fitted,
+    outFormat,
+    ctx.quality,
+    ctx.maxBytes,
+    bakeOrientation(ctx.metadata),
+  );
+  return {
+    bytes: encoded.bytes,
+    format: outFormat,
+    width: encoded.width,
+    height: encoded.height,
+    animated: false,
+    lossless: false,
+  };
 }
 
 /**
@@ -1258,9 +1596,9 @@ function pngIgnoreOrientation(options: DecodeLimits | undefined): PngDecodeOptio
   return { orientation: "ignore" };
 }
 
-function gifImageCount(bytes: Uint8Array): number {
+function gifHasMultipleImages(bytes: Uint8Array): boolean {
   if (bytes.length < 13) {
-    return 0;
+    return false;
   }
   const packed = bytes[10] ?? 0;
   let pos = 13;
@@ -1272,6 +1610,10 @@ function gifImageCount(bytes: Uint8Array): number {
     const marker = bytes[pos];
     if (marker === 0x3b) {
       break;
+    }
+    if (marker === 0x00) {
+      pos += 1;
+      continue;
     }
     if (marker === 0x2c) {
       if (pos + 10 > bytes.length) {
@@ -1285,6 +1627,9 @@ function gifImageCount(bytes: Uint8Array): number {
       pos += 1;
       pos = skipSubBlocks(bytes, pos);
       count += 1;
+      if (count > 1) {
+        return true;
+      }
       continue;
     }
     if (marker === 0x21) {
@@ -1294,7 +1639,7 @@ function gifImageCount(bytes: Uint8Array): number {
     }
     break;
   }
-  return count;
+  return false;
 }
 
 function skipSubBlocks(bytes: Uint8Array, start: number): number {
