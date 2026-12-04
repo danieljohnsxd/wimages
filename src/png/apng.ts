@@ -138,16 +138,24 @@ function orientResult(
   };
 }
 
+export type ApngStreamResult = {
+  readonly width: number;
+  readonly height: number;
+  readonly frameCount: number;
+  readonly loop: number | undefined;
+};
+
 /**
- * Decode an APNG to full-canvas RGBA frames, composited with dispose/blend.
- * A still PNG returns one frame and `loop: undefined`.
- * eXIf orientation is applied to every composited frame (same as `decodePng`).
+ * Stream APNG composited file-order RGBA frames one at a time through a single
+ * reusable canvas. `frame.data` is overwritten by the next frame — copy or
+ * resize it synchronously inside `onFrame`.
  */
-export function decodeApngFromChunks(
+export function decodeApngChunksToFrames(
   chunks: readonly PngChunk[],
-  options?: PngDecodeOptions,
-): ApngDecodeResult {
-  const orientation = resolvePngOrientation(options?.orientation);
+  options: PngDecodeOptions | undefined,
+  onFrame: (frame: PixelBuffer, delayMs: number) => void,
+): ApngStreamResult {
+  resolvePngOrientation(options?.orientation);
   const ihdrChunk = chunks[0];
   if (ihdrChunk === undefined || ihdrChunk.type !== "IHDR") {
     throw pngError("must start with a 13-byte IHDR");
@@ -167,23 +175,15 @@ export function decodeApngFromChunks(
       header.interlace,
       color,
     );
-    return orientResult(
-      {
-        width: header.width,
-        height: header.height,
-        frames: [{ width: header.width, height: header.height, data }],
-        delays: [0],
-        loop: undefined,
-      },
-      chunks,
-      orientation,
-    );
+    onFrame({ width: header.width, height: header.height, data }, 0);
+    return { width: header.width, height: header.height, frameCount: 1, loop: undefined };
   }
 
   const { width, height } = header;
   const canvas = new Uint8Array(width * height * 4);
-  const frames: PixelBuffer[] = [];
-  const delays: number[] = [];
+  const canvasFrame: PixelBuffer = { width, height, data: canvas };
+  let savedBuf: Uint8Array | undefined;
+  let frameCount = 0;
 
   for (let i = 0; i < parsed.frames.length; i++) {
     const frame = parsed.frames[i];
@@ -205,7 +205,12 @@ export function decodeApngFromChunks(
     if (i === 0 && dispose === DISPOSE_PREVIOUS) {
       dispose = DISPOSE_BACKGROUND;
     }
-    const saved = dispose === DISPOSE_PREVIOUS ? canvas.slice() : undefined;
+    if (dispose === DISPOSE_PREVIOUS) {
+      if (savedBuf === undefined) {
+        savedBuf = new Uint8Array(canvas.length);
+      }
+      savedBuf.set(canvas);
+    }
 
     if (frame.blend === BLEND_SOURCE) {
       blitSource(canvas, width, height, patch, frame.width, frame.height, frame.x, frame.y);
@@ -215,14 +220,14 @@ export function decodeApngFromChunks(
       throw pngError(`invalid blend_op ${frame.blend}`);
     }
 
-    frames.push({ width, height, data: canvas.slice() });
-    delays.push(delayMs(frame.delayNum, frame.delayDen));
+    frameCount += 1;
+    onFrame(canvasFrame, delayMs(frame.delayNum, frame.delayDen));
 
     if (dispose === DISPOSE_BACKGROUND) {
       clearRect(canvas, width, height, frame.x, frame.y, frame.width, frame.height);
     } else if (dispose === DISPOSE_PREVIOUS) {
-      if (saved !== undefined) {
-        canvas.set(saved);
+      if (savedBuf !== undefined) {
+        canvas.set(savedBuf);
       } else {
         clearRect(canvas, width, height, frame.x, frame.y, frame.width, frame.height);
       }
@@ -231,13 +236,37 @@ export function decodeApngFromChunks(
     }
   }
 
+  return {
+    width,
+    height,
+    frameCount,
+    loop: frameCount > 1 ? parsed.numPlays : undefined,
+  };
+}
+
+/**
+ * Decode an APNG to full-canvas RGBA frames, composited with dispose/blend.
+ * A still PNG returns one frame and `loop: undefined`.
+ * eXIf orientation is applied to every composited frame (same as `decodePng`).
+ */
+export function decodeApngFromChunks(
+  chunks: readonly PngChunk[],
+  options?: PngDecodeOptions,
+): ApngDecodeResult {
+  const orientation = resolvePngOrientation(options?.orientation);
+  const frames: PixelBuffer[] = [];
+  const delays: number[] = [];
+  const info = decodeApngChunksToFrames(chunks, options, (frame, delay) => {
+    frames.push({ width: frame.width, height: frame.height, data: frame.data.slice() });
+    delays.push(delay);
+  });
   return orientResult(
     {
-      width,
-      height,
+      width: info.width,
+      height: info.height,
       frames,
       delays,
-      loop: frames.length > 1 ? parsed.numPlays : undefined,
+      loop: info.loop,
     },
     chunks,
     orientation,

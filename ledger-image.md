@@ -78,7 +78,7 @@ Sniffs the container (PNG signature, `FF D8`, `GIF87a`/`GIF89a`) and dispatches.
 
 Separable two-pass resampling; Lanczos3 with support scaled by the downscale ratio (so a 5× downscale does not alias), `"box"` as the cheap area-average alternative. Premultiplied alpha through the filter (no dark fringes on transparent edges), skipped entirely for opaque images (which store 3 floats/pixel in the ring buffer). Bounded ring buffer of `vert.maxCount` rows (~0.5 MB for 12–21 MP → 2048 px, replacing the old full `dstW × srcH` Float32 intermediate that allocated ~99–123 MB). Never upscales unless asked. 4000×3000 → 2048×1536 in ~260 ms (+18 MB isolated RSS, including the 12 MB output) on Node 24.
 
-Not doing: bicubic/bilinear variants (Lanczos3 downscale is the quality answer, box is the speed answer), rotation/crop (orientation is handled in decode).
+Not doing: bicubic/bilinear variants (Lanczos3 downscale is the quality answer, box is the speed answer). `fit: "contain" | "cover"` with `gravity` (`"center" | "top" | "bottom" | "left" | "right" | { x, y }`) and `crop` are built directly into `createRowResizer` (skipping cropped-out rows in O(1)) and mapped back to file orientation so `shrinkImage` streams square avatars and cards across all 8 EXIF orientations without a full-size copy.
 
 ## Streaming decode → resize (2026-12)
 
@@ -86,8 +86,9 @@ Before streaming, shrinking a 21 MP (5600×3750) photo allocated the full 84 MB 
 
 Now:
 
-- `createRowResizer` (internal) accepts source rows sequentially into the bounded `vert.maxCount` ring buffer.
-- `shrinkImage` peeks JPEG headers (`peekJpegHeader`): if the image already fits `maxSide` and stays JPEG, it goes straight to lossless `transcodeJpeg` without decoding pixels; otherwise it selects the largest DCT scale (`"1/8"`, `"1/4"`, `"1/2"`, or `"1/1"`) whose scaled dimensions stay `>= fileFit`, streams `decodeJpegToRows` directly into `createRowResizer` in file orientation, and applies EXIF orientation on the small resized buffer (Lanczos3 is symmetric, matching decode→orient→resize within ±1 LSB).
-- `shrinkImage` on sequential PNGs larger than `maxSide` streams `decodePngToRows` directly into `createRowResizer` while computing `prefersPng` (alpha, ≤ 256 colors, left-neighbor flatness) in O(1) memory on the fly.
+- `createRowResizer` (internal) accepts source rows sequentially into the bounded `vert.maxCount` ring buffer, with optional source `crop` window skipping out-of-band rows in O(1).
+- `shrinkImage` peeks JPEG headers (`peekJpegHeader`): if the image already fits without cropping/resizing and stays JPEG, it goes straight to lossless `transcodeJpeg`; otherwise it maps any `cover` crop into file orientation, selects the largest DCT scale (`"1/8"`, `"1/4"`, `"1/2"`, or `"1/1"`) whose cropped scaled dimensions stay `>= fileDst`, streams `decodeJpegToRows` directly into `createRowResizer`, and applies EXIF orientation on the small resized buffer.
+- `shrinkImage` on sequential PNGs streams `decodePngChunksToRows` directly into `createRowResizer` while computing `prefersPng` in O(1) memory on the fly.
+- `shrinkImage` on animated GIF and APNG streams composited frames one at a time through a single reusable full-size canvas (`decodeGifFrames` / `decodeApngChunksToFrames`), immediately resizing/cropping each frame before decoding the next.
 
-Measured isolated peak extra RSS (`pnpm bench:mem` at 5600×3750): baseline JPEG → 2048: +244.7 MB → **+26.0 MB** (2.27 s → **435 ms**); baseline JPEG → 192 px headshot: **+9.3 MB** (**81 ms**, 90.8 MB total RSS); progressive JPEG → 192 px: **+9.1 MB** (**67 ms**, 87.7 MB total RSS); progressive JPEG → 2048: +277.4 MB → **+86.8 MB** (2.37 s → **719 ms**); sequential PNG → 2048: +276.4 MB → **+40.6 MB** (5.90 s → **1.27 s**).
+Measured isolated peak extra RSS (`pnpm bench:mem` at 5600×3750): baseline JPEG → 2048: +244.7 MB → **+25.3 MB** (**441 ms**); baseline JPEG → 192×192 cover: **+7.2 MB** (**80 ms**); progressive JPEG → 2048: +277.4 MB → **+44.2 MB** (**717 ms**, compact 16-coeff + 8 B bitmask storage); progressive JPEG → 192 px: **+8.6 MB** (**68 ms**); sequential PNG → 2048: +276.4 MB → **+38.5 MB** (**1.27 s**); 40×640×480 GIF → 256: **+37.5 MB** (**405 ms**).

@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   createPixelBuffer,
+  decodeApng,
+  decodeGif,
   decodeImage,
   decodeJpeg,
   decodePng,
+  encodeApng,
+  encodeGif,
   encodeJpeg,
   encodePng,
   exifOrientation,
@@ -293,4 +297,221 @@ test("shrinkImage headshot (maxSide 192) uses 1/8 scaled decode cleanly on basel
     const mae = sumAbs / ref.data.length;
     assert.ok(mae < 4, `p=${progressive} headshot mae=${mae.toFixed(2)}`);
   }
+});
+
+function makeQuadrants(w: number, h: number): PixelBuffer {
+  const img = createPixelBuffer(w, h);
+  const halfW = w >> 1;
+  const halfH = h >> 1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const right = x >= halfW;
+      const bottom = y >= halfH;
+      // TL: red, TR: green, BL: blue, BR: yellow
+      img.data[i] = !right && !bottom ? 240 : right && bottom ? 240 : 20;
+      img.data[i + 1] = right ? 240 : 20;
+      img.data[i + 2] = !right && bottom ? 240 : 20;
+      img.data[i + 3] = 255;
+    }
+  }
+  return img;
+}
+
+test('resize supports crop, fit "contain", and fit "cover" with gravities', () => {
+  // 80×40 wide image: left half is red/blue, right half is green/yellow.
+  const wide = makeQuadrants(80, 40);
+
+  const leftSquare = resize(wide, { width: 20, height: 20, fit: "cover", gravity: "left" });
+  assert.equal(leftSquare.width, 20);
+  assert.equal(leftSquare.height, 20);
+  // Top-left of leftSquare should be red (TL quadrant).
+  assert.ok((leftSquare.data[0] ?? 0) > 200 && (leftSquare.data[1] ?? 0) < 50);
+
+  const rightSquare = resize(wide, { width: 20, height: 20, fit: "cover", gravity: "right" });
+  // Top-left of rightSquare should be green (TR quadrant).
+  assert.ok((rightSquare.data[1] ?? 0) > 200 && (rightSquare.data[0] ?? 0) < 50);
+
+  // Focal point { x: 1, y: 0.5 } matches gravity "right".
+  const focalRight = resize(wide, {
+    width: 20,
+    height: 20,
+    fit: "cover",
+    gravity: { x: 1, y: 0.5 },
+  });
+  assert.deepEqual(focalRight.data, rightSquare.data);
+
+  // Tall 40×80 image: top gravity keeps top half, bottom gravity keeps bottom half.
+  const tall = makeQuadrants(40, 80);
+  const topSq = resize(tall, { width: 20, height: 20, fit: "cover", gravity: "top" });
+  assert.ok((topSq.data[0] ?? 0) > 200 && (topSq.data[2] ?? 0) < 50); // red (TL)
+  const botSq = resize(tall, { width: 20, height: 20, fit: "cover", gravity: "bottom" });
+  assert.ok((botSq.data[2] ?? 0) > 200 && (botSq.data[0] ?? 0) < 50); // blue (BL)
+
+  // Contain preserves aspect inside box.
+  const contained = resize(wide, { width: 40, height: 40, fit: "contain" });
+  assert.equal(contained.width, 40);
+  assert.equal(contained.height, 20);
+
+  // Cover with upscale: false never upscales a small image.
+  const noUp = resize(wide, { width: 200, height: 200, fit: "cover" });
+  assert.equal(noUp.width, 40);
+  assert.equal(noUp.height, 40);
+
+  // Explicit crop alone slices exact pixels.
+  const cropped = resize(wide, { crop: { x: 40, y: 0, width: 40, height: 20 } });
+  assert.equal(cropped.width, 40);
+  assert.equal(cropped.height, 20);
+  assert.ok((cropped.data[1] ?? 0) > 200 && (cropped.data[0] ?? 0) < 50);
+
+  // Validation errors.
+  assert.throws(() => resize(wide, { width: 20, height: 20, fit: untyped("stretch") }), RangeError);
+  assert.throws(
+    () => resize(wide, { width: 20, height: 20, fit: "cover", gravity: untyped("north") }),
+    RangeError,
+  );
+  assert.throws(
+    () => resize(wide, { width: 20, height: 20, fit: "cover", gravity: { x: 1.5, y: 0.5 } }),
+    RangeError,
+  );
+  assert.throws(() => resize(wide, { crop: { x: 60, y: 0, width: 40, height: 20 } }), RangeError);
+});
+
+test('shrinkImage streaming fit "cover" matches upright decode+cover across all 8 EXIF orientations', () => {
+  const src = makeQuadrants(144, 96);
+  for (let orientation = 1; orientation <= 8; orientation++) {
+    const exif = exifTiff(orientation);
+
+    // JPEG streaming cover + gravity "top"
+    const jpg = encodeJpeg(src, { quality: 92, metadata: { exif } });
+    const shrunkJpg = shrinkImage(jpg, {
+      width: 48,
+      height: 48,
+      fit: "cover",
+      gravity: "top",
+      quality: 95,
+    });
+    assert.equal(shrunkJpg.width, 48);
+    assert.equal(shrunkJpg.height, 48);
+    const gotJpg = decodeJpeg(shrunkJpg.bytes);
+    const refJpg = resize(decodeJpeg(jpg), {
+      width: 48,
+      height: 48,
+      fit: "cover",
+      gravity: "top",
+    });
+    let sumJpg = 0;
+    for (let i = 0; i < refJpg.data.length; i++) {
+      sumJpg += Math.abs((refJpg.data[i] ?? 0) - (gotJpg.data[i] ?? 0));
+    }
+    const maeJpg = sumJpg / refJpg.data.length;
+    assert.ok(maeJpg < 5, `JPEG cover ori=${orientation} mae=${maeJpg.toFixed(2)}`);
+
+    // PNG streaming cover + gravity "top"
+    const png = encodePng(src, { effort: "fast", metadata: { exif } });
+    const shrunkPng = shrinkImage(png, {
+      width: 48,
+      height: 48,
+      fit: "cover",
+      gravity: "top",
+      format: "png",
+    });
+    assert.equal(shrunkPng.width, 48);
+    assert.equal(shrunkPng.height, 48);
+    const gotPng = decodePng(shrunkPng.bytes);
+    const refPng = resize(decodePng(png), {
+      width: 48,
+      height: 48,
+      fit: "cover",
+      gravity: "top",
+    });
+    assert.deepEqual(gotPng.data, refPng.data, `PNG cover ori=${orientation} exact match`);
+  }
+});
+
+test("shrinkImage 1600×1200 → 192×192 square cover avatar uses 1/8 DCT scaling cleanly", () => {
+  const src = makeGradient(1600, 1200);
+  for (const progressive of [false, true]) {
+    const jpg = encodeJpeg(src, { quality: 85, progressive });
+    const out = shrinkImage(jpg, { width: 192, height: 192, fit: "cover", gravity: "top" });
+    assert.equal(out.width, 192);
+    assert.equal(out.height, 192);
+    assert.equal(out.format, "jpeg");
+    const got = decodeJpeg(out.bytes);
+    const ref = resize(decodeJpeg(jpg), { width: 192, height: 192, fit: "cover", gravity: "top" });
+    let sum = 0;
+    for (let i = 0; i < ref.data.length; i++) {
+      sum += Math.abs((ref.data[i] ?? 0) - (got.data[i] ?? 0));
+    }
+    const mae = sum / ref.data.length;
+    assert.ok(mae < 4, `p=${progressive} 192x192 cover mae=${mae.toFixed(2)}`);
+  }
+});
+
+test("shrinkImage streams animated GIF and APNG frames without materializing full-size sequences", () => {
+  const mkFrame = (step: number): PixelBuffer => {
+    const img = createPixelBuffer(120, 80);
+    for (let y = 0; y < 80; y++) {
+      for (let x = 0; x < 120; x++) {
+        const i = (y * 120 + x) * 4;
+        const inBox = x >= step * 15 && x < step * 15 + 30 && y >= 20 && y < 60;
+        img.data[i] = inBox ? 240 : 30;
+        img.data[i + 1] = inBox ? 60 : 50;
+        img.data[i + 2] = inBox ? 40 : 90;
+        img.data[i + 3] = 255;
+      }
+    }
+    return img;
+  };
+  const srcFrames = [mkFrame(0), mkFrame(1), mkFrame(2), mkFrame(3)];
+
+  // Animated GIF resize + cover crop.
+  const gif = encodeGif(
+    srcFrames.map((f) => ({ ...f, delay: 70 })),
+    { loop: 0 },
+  );
+  const shrunkGif = shrinkImage(gif, { maxSide: 60 });
+  assert.equal(shrunkGif.format, "gif");
+  assert.equal(shrunkGif.animated, true);
+  assert.equal(shrunkGif.width, 60);
+  assert.equal(shrunkGif.height, 40);
+  const decGif = decodeGif(shrunkGif.bytes);
+  assert.equal(decGif.frames.length, 4);
+  assert.equal(decGif.loop, 0);
+  assert.deepEqual(decGif.delays, [70, 70, 70, 70]);
+
+  const coverGif = shrinkImage(gif, { width: 40, height: 40, fit: "cover", gravity: "left" });
+  assert.equal(coverGif.width, 40);
+  assert.equal(coverGif.height, 40);
+  assert.equal(coverGif.animated, true);
+
+  // Animated PNG with EXIF orientation 6: resized & oriented upright.
+  const apngBase = encodeApng(
+    srcFrames.map((f) => ({ image: f, delay: 60 })),
+    { loop: 0 },
+  );
+  const ihdrEnd = 8 + 25;
+  const raw = exifTiff(6);
+  const pngWithExif = encodePng(mkFrame(0), { effort: "fast", metadata: { exif: raw } });
+  const len =
+    ((pngWithExif[ihdrEnd] ?? 0) << 24) |
+    ((pngWithExif[ihdrEnd + 1] ?? 0) << 16) |
+    ((pngWithExif[ihdrEnd + 2] ?? 0) << 8) |
+    (pngWithExif[ihdrEnd + 3] ?? 0);
+  const exifChunk = pngWithExif.subarray(ihdrEnd, ihdrEnd + 12 + len);
+  const apngOri6 = new Uint8Array(apngBase.length + exifChunk.length);
+  apngOri6.set(apngBase.subarray(0, ihdrEnd), 0);
+  apngOri6.set(exifChunk, ihdrEnd);
+  apngOri6.set(apngBase.subarray(ihdrEnd), ihdrEnd + exifChunk.length);
+
+  const shrunkApng = shrinkImage(apngOri6, { maxSide: 60 });
+  assert.equal(shrunkApng.format, "png");
+  assert.equal(shrunkApng.animated, true);
+  // 120×80 rotated 90° CW → 80×120 → maxSide 60 → 40×60!
+  assert.equal(shrunkApng.width, 40);
+  assert.equal(shrunkApng.height, 60);
+  const decApng = decodeApng(shrunkApng.bytes);
+  assert.equal(decApng.frames.length, 4);
+  assert.equal(decApng.width, 40);
+  assert.equal(decApng.height, 60);
 });

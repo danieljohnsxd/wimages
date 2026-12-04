@@ -19,7 +19,14 @@ export {
   type ShrinkOptions,
   type ShrinkResult,
 } from "./image.ts";
-export { fitSize, resize, type ResizeOptions } from "./resize.ts";
+export {
+  fitSize,
+  resize,
+  type CropRect,
+  type ResizeFit,
+  type ResizeGravity,
+  type ResizeOptions,
+} from "./resize.ts";
 export { exifOrientation, withExifOrientation, type ImageMetadata } from "./metadata.ts";
 
 // Pixels + guards

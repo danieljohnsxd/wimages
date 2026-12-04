@@ -265,19 +265,23 @@ function checkFrameBudget(
   }
 }
 
+export type GifStreamResult = {
+  readonly width: number;
+  readonly height: number;
+  readonly frameCount: number;
+  readonly loop: number | undefined;
+};
+
 /**
- * GIF87a / GIF89a decode: bytes in, composited RGBA frames out.
- *
- * Image descriptors that lie outside the logical screen throw (same rule as
- * `decodeApng`). `maxPixels` is a budget on **total** materialized pixels
- * (`logical-screen width × height × frame count`); the working canvas is
- * allocated only after the first image descriptor, so a header-only file does
- * not reserve a raster. Delays are milliseconds (centiseconds × 10; 0 stays 0).
- *
- * Disposal 3 restores the canvas saved before the frame was drawn. If nothing
- * was saved (first frame), the frame rectangle is cleared like disposal 2.
+ * Stream GIF87a / GIF89a composited RGBA frames one at a time through a single
+ * reusable canvas. `frame.data` is overwritten by the next frame — copy or
+ * resize it synchronously inside `onFrame`.
  */
-export function decodeGif(bytes: Uint8Array, options?: DecodeLimits): GifDecodeResult {
+export function decodeGifFrames(
+  bytes: Uint8Array,
+  options: DecodeLimits | undefined,
+  onFrame: (frame: PixelBuffer, delayMs: number) => void,
+): GifStreamResult {
   if (!isGifHeader(bytes)) {
     throw gifError("invalid header");
   }
@@ -303,9 +307,10 @@ export function decodeGif(bytes: Uint8Array, options?: DecodeLimits): GifDecodeR
   let transparentIndex: number | undefined;
 
   let canvas: Uint8Array | undefined;
-  const frames: PixelBuffer[] = [];
-  const delays: number[] = [];
-  let saved: Uint8Array | undefined;
+  let canvasFrame: PixelBuffer | undefined;
+  let savedBuf: Uint8Array | undefined;
+  let hasSaved = false;
+  let frameCount = 0;
 
   while (r.remaining > 0) {
     const sep = r.readByte();
@@ -362,7 +367,7 @@ export function decodeGif(bytes: Uint8Array, options?: DecodeLimits): GifDecodeR
     checkDimensions("GIF", frameW, frameH, maxPixels);
     checkImageRect(left, top, frameW, frameH, width, height);
 
-    const nextCount = frames.length + 1;
+    const nextCount = frameCount + 1;
     checkFrameBudget(width, height, nextCount, maxPixels);
 
     const descPacked = r.readByte();
@@ -384,23 +389,28 @@ export function decodeGif(bytes: Uint8Array, options?: DecodeLimits): GifDecodeR
     }
     const indexed = interlaced ? deinterlace(raw, frameW, frameH) : raw;
 
-    if (canvas === undefined) {
+    if (canvas === undefined || canvasFrame === undefined) {
       canvas = new Uint8Array(width * height * 4);
+      canvasFrame = { width, height, data: canvas };
     }
 
     if (disposal === 3) {
-      saved = canvas.slice();
+      if (savedBuf === undefined) {
+        savedBuf = new Uint8Array(canvas.length);
+      }
+      savedBuf.set(canvas);
+      hasSaved = true;
     }
 
     drawIndexed(canvas, width, indexed, left, top, frameW, frameH, colorTable, transparentIndex);
-    frames.push({ width, height, data: canvas.slice() });
-    delays.push(delayCs * 10);
+    frameCount = nextCount;
+    onFrame(canvasFrame, delayCs * 10);
 
     if (disposal === 2) {
       clearRect(canvas, width, height, left, top, frameW, frameH);
     } else if (disposal === 3) {
-      if (saved !== undefined) {
-        canvas.set(saved);
+      if (hasSaved && savedBuf !== undefined) {
+        canvas.set(savedBuf);
       } else {
         clearRect(canvas, width, height, left, top, frameW, frameH);
       }
@@ -409,12 +419,34 @@ export function decodeGif(bytes: Uint8Array, options?: DecodeLimits): GifDecodeR
     delayCs = 0;
     disposal = 0;
     transparentIndex = undefined;
-    saved = undefined;
+    hasSaved = false;
   }
 
-  if (frames.length === 0) {
+  if (frameCount === 0) {
     throw gifError("has no image data");
   }
 
-  return { width, height, frames, delays, loop };
+  return { width, height, frameCount, loop };
+}
+
+/**
+ * GIF87a / GIF89a decode: bytes in, composited RGBA frames out.
+ *
+ * Image descriptors that lie outside the logical screen throw (same rule as
+ * `decodeApng`). `maxPixels` is a budget on **total** materialized pixels
+ * (`logical-screen width × height × frame count`); the working canvas is
+ * allocated only after the first image descriptor, so a header-only file does
+ * not reserve a raster. Delays are milliseconds (centiseconds × 10; 0 stays 0).
+ *
+ * Disposal 3 restores the canvas saved before the frame was drawn. If nothing
+ * was saved (first frame), the frame rectangle is cleared like disposal 2.
+ */
+export function decodeGif(bytes: Uint8Array, options?: DecodeLimits): GifDecodeResult {
+  const frames: PixelBuffer[] = [];
+  const delays: number[] = [];
+  const info = decodeGifFrames(bytes, options, (frame, delay) => {
+    frames.push({ width: frame.width, height: frame.height, data: frame.data.slice() });
+    delays.push(delay);
+  });
+  return { width: info.width, height: info.height, frames, delays, loop: info.loop };
 }

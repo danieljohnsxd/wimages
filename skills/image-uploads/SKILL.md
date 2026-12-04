@@ -9,7 +9,7 @@ description: Shrink, optimize, or pick the format for user-uploaded images (JPEG
 
 - Use for an upload path where native libraries are unavailable or unwanted: Cloudflare Workers, Convex actions, Deno Deploy, Web Workers, edge functions.
 - Use `sharp` (libvips) instead on a normal Node server with volume: 5–10× faster, more formats.
-- Not for WebP / AVIF / HEIC output, crops, sprites, or color conversion. WebP/AVIF/HEIC/BMP/TIFF input throws a named error.
+- Not for WebP / AVIF / HEIC output, sprites, or color conversion. WebP/AVIF/HEIC/BMP/TIFF input throws a named error.
 - Not for non-image bytes: use the sibling `wgzip` (gzip/deflate) or `wzstd` (zstd). Images are already compressed.
 
 ## Happy path
@@ -22,11 +22,14 @@ import { shrinkImage, optimizeImage } from "wimages";
 const out = shrinkImage(bytes, { maxSide: 2048, maxBytes: 1 << 20 });
 // out.bytes, out.format ("jpeg" | "png" | "gif"), out.width, out.height, out.animated
 
+// Square avatar crop (streams at 1/8 DCT on 21 MP JPEGs: ~80 ms, +7 MB extra RSS).
+const avatar = shrinkImage(bytes, { width: 192, height: 192, fit: "cover", gravity: "top" });
+
 // Archive: pixel-identical, smaller or same size, private metadata stripped.
 const { bytes: archived } = optimizeImage(bytes);
 ```
 
-`maxPixels` is the decode budget (default 50,331,648 ≈ 50 MP, every animation frame counts). `shrinkImage` streams baseline JPEG and sequential PNG straight into the resized 2048 px buffer (~27–40 MB extra RSS on a 21 MP file), so large camera photos fit inside Cloudflare Workers (128 MB) and Convex isolates (64 MB). Lower `maxPixels` (e.g. `16_000_000`) if you call raw `decodeImage` / `decodeJpeg` / `decodePng` or accept large progressive JPEGs / multi-frame animations in tight isolates.
+`maxPixels` is the decode budget (default 50,331,648 ≈ 50 MP, every animation frame counts). `shrinkImage` streams baseline JPEG, progressive JPEG (compact scaled DCT coefficients), sequential PNG, and animated GIF/APNG frames directly into the resized buffer (~25–44 MB extra RSS on a 21 MP file), so large camera photos and multi-frame animations fit inside Cloudflare Workers (128 MB) and Convex isolates (64 MB). Lower `maxPixels` (e.g. `16_000_000`) if you call raw `decodeImage` / `decodeJpeg` / `decodePng` in tight isolates.
 
 ## Which format?
 
@@ -49,7 +52,7 @@ WebP/AVIF/HEIC are never output. iPhone HEIC arrives as JPEG when the `<input ty
 - Keep `keepMetadata` at its default `false` for anything user-facing: it strips EXIF (GPS, device, time), XMP and text, keeps the ICC profile and orientation. `true` keeps GPS.
 - `shrinkImage` output is always new bytes; `optimizeImage` may return the input object when there was nothing to improve or strip (`changed: false`).
 - Do not force `format: "jpeg"` on screenshots or alpha images (blur, white background) or on animations (first frame only).
-- Everything is synchronous and CPU-bound (≈ 0.44 s for a 21 MP baseline JPEG → 2048 px, ≈ 80 ms for a 21 MP JPEG → 192 px avatar via automatic 1/8 DCT scaling): run it in a Worker / isolate, not on a UI thread. For custom crop+resize flows (e.g. face-cropped avatars), call `probeImage(bytes)` to inspect upright dimensions with zero decode, then pass `{ scale: "1/2" | "1/4" | "1/8" }` to `decodeJpeg` to shrink on load.
+- Everything is synchronous and CPU-bound (≈ 0.44 s for a 21 MP baseline JPEG → 2048 px, ≈ 80 ms for a 21 MP JPEG → 192×192 square avatar via automatic 1/8 DCT scaling + streaming cover crop): run it in a Worker / isolate, not on a UI thread. For custom decode flows, call `probeImage(bytes)` to inspect upright dimensions with zero decode, then pass `{ scale: "1/2" | "1/4" | "1/8" }` to `decodeJpeg` to shrink on load.
 - Validate type and dimensions by bytes with `sniffImageFormat(bytes)` or `probeImage(bytes, { maxPixels })`, not by file extension or MIME header.
 - There are no compression levels: PNG effort is `"fast" | "strong"`, JPEG quality is `"small" | "balanced" | "high"` (or the IJG 1–100 number). The product verbs pick these for you.
 

@@ -24,6 +24,7 @@ import { join } from "node:path";
 import {
   decodeJpeg,
   decodePng,
+  encodeGif,
   encodeJpeg,
   encodePng,
   resize,
@@ -33,10 +34,12 @@ import {
 type CaseId =
   | "shrink-21mp-jpeg-baseline"
   | "shrink-21mp-jpeg-headshot"
+  | "shrink-21mp-jpeg-cover"
   | "shrink-21mp-jpeg-progressive"
   | "shrink-21mp-jpeg-progressive-headshot"
   | "decode-21mp-jpeg-1-8"
   | "shrink-21mp-png"
+  | "shrink-gif-anim"
   | "decode-12mp-jpeg-baseline"
   | "decode-12mp-png"
   | "resize-12mp-to-2048";
@@ -46,7 +49,7 @@ type CaseSpec = {
   readonly label: string;
   /** Max allowed extra peak RSS (MB) above a clean child holding the input. */
   readonly maxExtraRssMb: number;
-  readonly fixture: "jpg21b" | "jpg21p" | "png21" | "jpg12b" | "png12" | "raw12";
+  readonly fixture: "jpg21b" | "jpg21p" | "png21" | "gif40" | "jpg12b" | "png12" | "raw12";
 };
 
 type WorkerReport = {
@@ -78,9 +81,15 @@ const CASES: readonly CaseSpec[] = [
     fixture: "jpg21b",
   },
   {
+    id: "shrink-21mp-jpeg-cover",
+    label: "shrinkImage 21MP JPEG → 192×192 cover",
+    maxExtraRssMb: 25,
+    fixture: "jpg21b",
+  },
+  {
     id: "shrink-21mp-jpeg-progressive",
     label: "shrinkImage 21MP progressive JPEG → 2048",
-    maxExtraRssMb: 110,
+    maxExtraRssMb: 60,
     fixture: "jpg21p",
   },
   {
@@ -100,6 +109,12 @@ const CASES: readonly CaseSpec[] = [
     label: "shrinkImage 21MP sequential PNG → 2048",
     maxExtraRssMb: 55,
     fixture: "png21",
+  },
+  {
+    id: "shrink-gif-anim",
+    label: "shrinkImage 40×640×480 GIF → 256",
+    maxExtraRssMb: 50,
+    fixture: "gif40",
   },
   {
     id: "decode-12mp-jpeg-baseline",
@@ -170,6 +185,36 @@ function synthScreenshot(
   return { width: w, height: h, data };
 }
 
+function synthGifAnim(frameCount: number, w: number, h: number): Uint8Array {
+  const frames: Array<{ width: number; height: number; data: Uint8Array; delay: number }> = [];
+  for (let f = 0; f < frameCount; f++) {
+    const data = new Uint8Array(w * h * 4);
+    const cx = Math.floor(((f + 0.5) / frameCount) * (w - 80)) + 40;
+    const cy = Math.floor(h / 2 + Math.sin(f * 0.4) * (h * 0.25));
+    for (let y = 0; y < h; y++) {
+      const row = y * w * 4;
+      const bg = ((y >> 4) & 1) === 0 ? 30 : 45;
+      for (let x = 0; x < w; x++) {
+        const i = row + (x << 2);
+        const dx = x - cx;
+        const dy = y - cy;
+        if (dx * dx + dy * dy <= 1600) {
+          data[i] = 240;
+          data[i + 1] = 80 + ((f * 5) & 127);
+          data[i + 2] = 40;
+        } else {
+          data[i] = bg;
+          data[i + 1] = bg + 10;
+          data[i + 2] = bg + 25;
+        }
+        data[i + 3] = 255;
+      }
+    }
+    frames.push({ width: w, height: h, data, delay: 50 });
+  }
+  return encodeGif(frames, { loop: 0, maxColors: 64 });
+}
+
 function runWorker(id: string, fixturePath: string): void {
   const input = fixturePath === "" ? new Uint8Array(0) : new Uint8Array(readFileSync(fixturePath));
   let outBytes = 0;
@@ -204,12 +249,26 @@ function runWorker(id: string, fixturePath: string): void {
     const res = shrinkImage(input, { maxSide: 192, maxBytes: 1 << 20 });
     outBytes = res.bytes.length;
     detail = `${res.format} ${res.width}x${res.height}`;
+  } else if (id === "shrink-21mp-jpeg-cover") {
+    const res = shrinkImage(input, {
+      width: 192,
+      height: 192,
+      fit: "cover",
+      gravity: "top",
+      maxBytes: 1 << 20,
+    });
+    outBytes = res.bytes.length;
+    detail = `${res.format} ${res.width}x${res.height}`;
   } else if (id === "decode-21mp-jpeg-1-8") {
     const img = decodeJpeg(input, { scale: "1/8" });
     outBytes = img.data.length;
     detail = `${img.width}x${img.height}`;
   } else if (id === "shrink-21mp-png") {
     const res = shrinkImage(input, { maxSide: 2048, maxBytes: 1 << 20 });
+    outBytes = res.bytes.length;
+    detail = `${res.format} ${res.width}x${res.height}`;
+  } else if (id === "shrink-gif-anim") {
+    const res = shrinkImage(input, { maxSide: 256, maxBytes: 1 << 20 });
     outBytes = res.bytes.length;
     detail = `${res.format} ${res.width}x${res.height}`;
   } else if (id === "decode-12mp-jpeg-baseline") {
@@ -322,6 +381,11 @@ function main(): void {
       const p = join(dir, "21mp.png");
       writeFileSync(p, encodePng(img21s, { effort: "fast" }));
       paths["png21"] = p;
+    }
+    if (needed.has("gif40")) {
+      const p = join(dir, "anim40.gif");
+      writeFileSync(p, synthGifAnim(40, 640, 480));
+      paths["gif40"] = p;
     }
     if (needed.has("jpg12b") || needed.has("png12") || needed.has("raw12")) {
       const img12 = synth(W12, H12);

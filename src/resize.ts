@@ -13,12 +13,40 @@
 import { checkDimensions } from "./limits.ts";
 import { createPixelBuffer, type PixelBuffer } from "./pixels.ts";
 
+export type ResizeFit = "fill" | "contain" | "cover";
+
+export type ResizeGravity =
+  | "center"
+  | "top"
+  | "bottom"
+  | "left"
+  | "right"
+  | { readonly x: number; readonly y: number };
+
+export type CropRect = {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+};
+
 export type ResizeOptions = {
   /** Longest side after resize. Aspect preserved. Never upscales unless `upscale: true`. */
   readonly maxSide?: number;
-  /** Exact target size (aspect NOT preserved). Mutually exclusive with maxSide. */
+  /** Target width (paired with `height`). Mutually exclusive with `maxSide`. */
   readonly width?: number;
+  /** Target height (paired with `width`). Mutually exclusive with `maxSide`. */
   readonly height?: number;
+  /**
+   * How `width` and `height` fit the source. Default `"fill"` (exact size,
+   * stretches if aspect differs). `"contain"` fits inside `width × height`
+   * preserving aspect. `"cover"` crops to fill the aspect ratio using `gravity`.
+   */
+  readonly fit?: ResizeFit;
+  /** Focal point for `fit: "cover"`. Default `"center"`. Normalized `{ x, y }` in `0..1` also accepted. */
+  readonly gravity?: ResizeGravity;
+  /** Optional source pixel crop applied before resizing (must lie within source bounds). */
+  readonly crop?: CropRect;
   /** Default false: images already within bounds are returned as-is (same object). */
   readonly upscale?: boolean;
   /** Default "lanczos3". "box" is area-average (fast, fine for ≥2× downscale). */
@@ -71,6 +99,46 @@ export function fitSize(
 }
 
 export function createRowResizer(
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  filter: FilterName,
+  opaque: boolean,
+  crop?: CropRect,
+): RowResizer {
+  const cropX = crop?.x ?? 0;
+  const cropY = crop?.y ?? 0;
+  const cropW = crop?.width ?? srcW;
+  const cropH = crop?.height ?? srcH;
+  const hasCrop = cropX !== 0 || cropY !== 0 || cropW !== srcW || cropH !== srcH;
+  const cropXBytes = cropX * 4;
+
+  const inner = createUncroppedRowResizer(cropW, cropH, dstW, dstH, filter, opaque);
+  if (!hasCrop) {
+    return inner;
+  }
+
+  let inY = 0;
+  const cropEndY = cropY + cropH;
+  return {
+    width: dstW,
+    height: dstH,
+    pushRow(srcRow: Uint8Array, offset = 0): void {
+      const y = inY;
+      inY += 1;
+      if (y < cropY || y >= cropEndY) {
+        return;
+      }
+      inner.pushRow(srcRow, offset + cropXBytes);
+    },
+    finish(): PixelBuffer {
+      return inner.finish();
+    },
+  };
+}
+
+function createUncroppedRowResizer(
   srcW: number,
   srcH: number,
   dstW: number,
@@ -255,8 +323,9 @@ export function resize(image: PixelBuffer, options: ResizeOptions): PixelBuffer 
   if (src.length !== srcW * srcH * 4) {
     throw new RangeError("RGBA data length must equal width * height * 4");
   }
-  const { dstW, dstH, filter } = resolveTarget(srcW, srcH, options);
-  if (dstW === srcW && dstH === srcH) {
+  const { dstW, dstH, filter, crop } = resolveResizePlan(srcW, srcH, options);
+  const fullFrame = crop.x === 0 && crop.y === 0 && crop.width === srcW && crop.height === srcH;
+  if (fullFrame && dstW === srcW && dstH === srcH) {
     return image;
   }
   // The source is already in memory, so only growth needs a budget: a
@@ -267,7 +336,7 @@ export function resize(image: PixelBuffer, options: ResizeOptions): PixelBuffer 
   }
 
   const opaque = isFullyOpaque(src);
-  const resizer = createRowResizer(srcW, srcH, dstW, dstH, filter, opaque);
+  const resizer = createRowResizer(srcW, srcH, dstW, dstH, filter, opaque, crop);
   const srcRowBytes = srcW * 4;
   for (let y = 0; y < srcH; y++) {
     resizer.pushRow(src, y * srcRowBytes);
@@ -275,25 +344,173 @@ export function resize(image: PixelBuffer, options: ResizeOptions): PixelBuffer 
   return resizer.finish();
 }
 
-function resolveTarget(
+export function resolveGravity(gravity: ResizeGravity | undefined): {
+  readonly x: number;
+  readonly y: number;
+} {
+  if (gravity === undefined || gravity === "center") {
+    return { x: 0.5, y: 0.5 };
+  }
+  if (gravity === "top") {
+    return { x: 0.5, y: 0 };
+  }
+  if (gravity === "bottom") {
+    return { x: 0.5, y: 1 };
+  }
+  if (gravity === "left") {
+    return { x: 0, y: 0.5 };
+  }
+  if (gravity === "right") {
+    return { x: 1, y: 0.5 };
+  }
+  if (typeof gravity === "object") {
+    const gx: unknown = Reflect.get(gravity, "x");
+    const gy: unknown = Reflect.get(gravity, "y");
+    if (
+      typeof gx === "number" &&
+      typeof gy === "number" &&
+      Number.isFinite(gx) &&
+      Number.isFinite(gy) &&
+      gx >= 0 &&
+      gx <= 1 &&
+      gy >= 0 &&
+      gy <= 1
+    ) {
+      return { x: gx, y: gy };
+    }
+  }
+  throw new RangeError(
+    'gravity must be "center", "top", "bottom", "left", "right", or { x, y } in 0..1',
+  );
+}
+
+/**
+ * Compute the largest crop inside `srcW × srcH` matching `targetW:targetH`,
+ * anchored by `gravity` (`0..1`).
+ */
+export function computeCoverCrop(
+  srcW: number,
+  srcH: number,
+  targetW: number,
+  targetH: number,
+  gravity?: ResizeGravity,
+): CropRect {
+  const g = resolveGravity(gravity);
+  const srcRatio = srcW / srcH;
+  const dstRatio = targetW / targetH;
+  let cropW = srcW;
+  let cropH = srcH;
+  if (srcRatio > dstRatio) {
+    cropW = Math.max(1, Math.min(srcW, Math.round(srcH * dstRatio)));
+  } else if (srcRatio < dstRatio) {
+    cropH = Math.max(1, Math.min(srcH, Math.round(srcW / dstRatio)));
+  }
+  const x = Math.max(0, Math.min(srcW - cropW, Math.round((srcW - cropW) * g.x)));
+  const y = Math.max(0, Math.min(srcH - cropH, Math.round((srcH - cropH) * g.y)));
+  return { x, y, width: cropW, height: cropH };
+}
+
+/** Map a display-space crop rectangle back into raw file orientation (inverse of `applyOrientation`). */
+export function mapCropToFileOrder(
+  fileW: number,
+  fileH: number,
+  rect: CropRect,
+  orientation: number,
+): CropRect {
+  switch (orientation) {
+    case 2:
+      return { x: fileW - rect.x - rect.width, y: rect.y, width: rect.width, height: rect.height };
+    case 3:
+      return {
+        x: fileW - rect.x - rect.width,
+        y: fileH - rect.y - rect.height,
+        width: rect.width,
+        height: rect.height,
+      };
+    case 4:
+      return { x: rect.x, y: fileH - rect.y - rect.height, width: rect.width, height: rect.height };
+    case 5:
+      return { x: rect.y, y: rect.x, width: rect.height, height: rect.width };
+    case 6:
+      return {
+        x: rect.y,
+        y: fileH - rect.x - rect.width,
+        width: rect.height,
+        height: rect.width,
+      };
+    case 7:
+      return {
+        x: fileW - rect.y - rect.height,
+        y: fileH - rect.x - rect.width,
+        width: rect.height,
+        height: rect.width,
+      };
+    case 8:
+      return {
+        x: fileW - rect.y - rect.height,
+        y: rect.x,
+        width: rect.height,
+        height: rect.width,
+      };
+    default:
+      return rect;
+  }
+}
+
+export function resolveResizePlan(
   srcW: number,
   srcH: number,
   options: ResizeOptions,
-): { dstW: number; dstH: number; filter: FilterName } {
+): {
+  readonly dstW: number;
+  readonly dstH: number;
+  readonly filter: FilterName;
+  readonly crop: CropRect;
+} {
   // Untyped JS callers can pass anything: check the runtime value, not the type.
   const filter: unknown = options.filter ?? "lanczos3";
   if (filter !== "lanczos3" && filter !== "box") {
     throw new RangeError('filter must be "lanczos3" or "box"');
+  }
+  const fit: unknown = options.fit ?? "fill";
+  if (fit !== "fill" && fit !== "contain" && fit !== "cover") {
+    throw new RangeError('fit must be "fill", "contain", or "cover"');
+  }
+  if (options.gravity !== undefined) {
+    resolveGravity(options.gravity);
   }
   const upscale = options.upscale === true;
   const hasMax = options.maxSide !== undefined;
   const hasW = options.width !== undefined;
   const hasH = options.height !== undefined;
 
+  let baseCrop: CropRect = { x: 0, y: 0, width: srcW, height: srcH };
+  if (options.crop !== undefined) {
+    const c = options.crop;
+    if (
+      !Number.isInteger(c.x) ||
+      !Number.isInteger(c.y) ||
+      !Number.isInteger(c.width) ||
+      !Number.isInteger(c.height) ||
+      c.x < 0 ||
+      c.y < 0 ||
+      c.width <= 0 ||
+      c.height <= 0 ||
+      c.x + c.width > srcW ||
+      c.y + c.height > srcH
+    ) {
+      throw new RangeError("crop must lie inside the image with positive width and height");
+    }
+    baseCrop = { x: c.x, y: c.y, width: c.width, height: c.height };
+  }
+
   if (hasMax && (hasW || hasH)) {
     throw new RangeError("maxSide and width/height are mutually exclusive");
   }
   if (!hasMax && !(hasW && hasH)) {
+    if (options.crop !== undefined) {
+      return { dstW: baseCrop.width, dstH: baseCrop.height, filter, crop: baseCrop };
+    }
     throw new RangeError("provide maxSide, or both width and height");
   }
 
@@ -301,15 +518,16 @@ function resolveTarget(
     const maxSide = options.maxSide;
     requirePositiveInt(maxSide, "maxSide");
     if (!upscale) {
-      const fit = fitSize(srcW, srcH, maxSide);
-      return { dstW: fit.width, dstH: fit.height, filter };
+      const fitted = fitSize(baseCrop.width, baseCrop.height, maxSide);
+      return { dstW: fitted.width, dstH: fitted.height, filter, crop: baseCrop };
     }
-    const longSide = srcW > srcH ? srcW : srcH;
+    const longSide = baseCrop.width > baseCrop.height ? baseCrop.width : baseCrop.height;
     const scale = maxSide / longSide;
     return {
-      dstW: Math.max(1, Math.round(srcW * scale)),
-      dstH: Math.max(1, Math.round(srcH * scale)),
+      dstW: Math.max(1, Math.round(baseCrop.width * scale)),
+      dstH: Math.max(1, Math.round(baseCrop.height * scale)),
       filter,
+      crop: baseCrop,
     };
   }
 
@@ -317,9 +535,37 @@ function resolveTarget(
   const height = options.height;
   requirePositiveInt(width, "width");
   requirePositiveInt(height, "height");
-  const dstW = upscale ? width : Math.min(width, srcW);
-  const dstH = upscale ? height : Math.min(height, srcH);
-  return { dstW, dstH, filter };
+
+  if (fit === "contain") {
+    const scale = Math.min(width / baseCrop.width, height / baseCrop.height);
+    if (!upscale && scale >= 1) {
+      return { dstW: baseCrop.width, dstH: baseCrop.height, filter, crop: baseCrop };
+    }
+    return {
+      dstW: Math.max(1, Math.min(width, Math.round(baseCrop.width * scale))),
+      dstH: Math.max(1, Math.min(height, Math.round(baseCrop.height * scale))),
+      filter,
+      crop: baseCrop,
+    };
+  }
+
+  if (fit === "cover") {
+    const inner = computeCoverCrop(baseCrop.width, baseCrop.height, width, height, options.gravity);
+    const crop: CropRect = {
+      x: baseCrop.x + inner.x,
+      y: baseCrop.y + inner.y,
+      width: inner.width,
+      height: inner.height,
+    };
+    if (!upscale && (crop.width < width || crop.height < height)) {
+      return { dstW: crop.width, dstH: crop.height, filter, crop };
+    }
+    return { dstW: width, dstH: height, filter, crop };
+  }
+
+  const dstW = upscale ? width : Math.min(width, baseCrop.width);
+  const dstH = upscale ? height : Math.min(height, baseCrop.height);
+  return { dstW, dstH, filter, crop: baseCrop };
 }
 
 function requirePositiveInt(value: number | undefined, name: string): asserts value is number {

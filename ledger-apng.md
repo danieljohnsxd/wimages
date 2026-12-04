@@ -36,3 +36,4 @@ Sources: Discord sticker guides (2026), Apple sticker pack docs, caniuse `apng`,
 - `maxPixels` bounds `canvas × acTL.num_frames` before compositing; `num_frames` 0 or a count mismatch throws; `fcTL` rects must lie inside the canvas.
 - `encodeApng({ loop })`: `undefined` → `num_plays = 1` (play once), `0` → forever, `n` → n. Matches `encodeGif`.
 - `eXIf` orientation is applied to every frame like `decodePng`.
+- Frame-streaming (2026-12): `decodeApngChunksToFrames` streams composited file-order frames through a single reusable canvas (plus a reusable `DISPOSE_PREVIOUS` backup), powering `shrinkImage` so resizing/cover-cropping an APNG never materializes all full-resolution frames at once.

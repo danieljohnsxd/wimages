@@ -6,7 +6,7 @@
  * JPEG for photos, PNG for graphics/alpha, animations stay animated, no metadata.
  */
 
-import { decodeGif, type GifDecodeResult } from "./gif/decode.ts";
+import { decodeGif, decodeGifFrames, type GifDecodeResult } from "./gif/decode.ts";
 import { encodeGif, type GifEncodeOptions, type GifFrame } from "./gif/encode.ts";
 import { rewriteGif, stripGifMetadata } from "./gif/optimize.ts";
 import {
@@ -42,6 +42,7 @@ import {
 } from "./png/decode.ts";
 import { encodePng, type PngEncodeOptions } from "./png/encode.ts";
 import {
+  decodeApngChunksToFrames,
   decodeApngFromChunks,
   encodeApng,
   isAnimatedPng,
@@ -55,7 +56,17 @@ import {
   stripPngMetadata,
 } from "./png/metadata.ts";
 import type { PngChunk } from "./png/chunk.ts";
-import { createRowResizer, fitSize, resize, type RowResizer } from "./resize.ts";
+import {
+  createRowResizer,
+  mapCropToFileOrder,
+  resize,
+  resolveGravity,
+  resolveResizePlan,
+  type CropRect,
+  type ResizeGravity,
+  type ResizeOptions,
+  type RowResizer,
+} from "./resize.ts";
 
 export type ImageFormat = "png" | "jpeg" | "gif";
 
@@ -102,8 +113,19 @@ export type OptimizeResult = {
 };
 
 export type ShrinkOptions = DecodeLimits & {
-  /** Longest side after shrinking. Default 2048. Never upscales. */
+  /** Longest side after shrinking. Default 2048. Mutually exclusive with `width`/`height`. Never upscales. */
   readonly maxSide?: number;
+  /** Target box width (paired with `height`). Mutually exclusive with `maxSide`. Never upscales. */
+  readonly width?: number;
+  /** Target box height (paired with `width`). Mutually exclusive with `maxSide`. Never upscales. */
+  readonly height?: number;
+  /**
+   * How `width`/`height` fit the image. Default `"contain"` (fit inside the box,
+   * preserving aspect). `"cover"` crops to fill the aspect ratio using `gravity`.
+   */
+  readonly fit?: "contain" | "cover";
+  /** Focal point for `fit: "cover"`. Default `"center"`. Normalized `{ x, y }` in `0..1` also accepted. */
+  readonly gravity?: ResizeGravity;
   /** Hard ceiling on output bytes. Default 1 MiB (1_048_576). Throws if it cannot be met at the floor. */
   readonly maxBytes?: number;
   /**
@@ -183,10 +205,20 @@ type Animation = {
   readonly loop: number | undefined;
 };
 
+type ShrinkResizeSpec =
+  | { readonly kind: "maxSide"; readonly maxSide: number }
+  | {
+      readonly kind: "box";
+      readonly width: number;
+      readonly height: number;
+      readonly fit: "contain" | "cover";
+      readonly gravity: ResizeGravity | undefined;
+    };
+
 type ShrinkContext = {
   readonly formatOpt: ShrinkFormat;
   readonly quality: NonNullable<JpegEncodeOptions["quality"]>;
-  readonly maxSide: number;
+  readonly resizeSpec: ShrinkResizeSpec;
   readonly maxBytes: number;
   readonly maxPixels: number | undefined;
   readonly metadata: ImageMetadata | undefined;
@@ -377,12 +409,128 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
  * `JPEG_QUALITY_LADDER` once per resolution; the long side then drops ×0.8 down
  * to `SHRINK_MIN_SIDE`. Animations drop colors, then frames, then resolution.
  */
+function parseShrinkResizeSpec(options: ShrinkOptions | undefined): ShrinkResizeSpec {
+  const hasMax = options?.maxSide !== undefined;
+  const hasW = options?.width !== undefined;
+  const hasH = options?.height !== undefined;
+  if (hasMax && (hasW || hasH)) {
+    throw namedRangeError("shrinkImage", "maxSide and width/height are mutually exclusive");
+  }
+  if (hasW !== hasH) {
+    throw namedRangeError("shrinkImage", "width and height must be provided together");
+  }
+  const fit: unknown = options?.fit;
+  if (fit !== undefined && fit !== "contain" && fit !== "cover") {
+    throw namedRangeError("shrinkImage", 'fit must be "contain" or "cover"');
+  }
+  if (options?.gravity !== undefined) {
+    try {
+      resolveGravity(options.gravity);
+    } catch (err) {
+      throw namedRangeError("shrinkImage", err instanceof Error ? err.message : "invalid gravity");
+    }
+  }
+  if (hasW && hasH) {
+    const width = options.width;
+    const height = options.height;
+    requirePositiveInt("shrinkImage", width, "width");
+    requirePositiveInt("shrinkImage", height, "height");
+    return {
+      kind: "box",
+      width,
+      height,
+      fit: fit === "cover" ? "cover" : "contain",
+      gravity: options.gravity,
+    };
+  }
+  const maxSide = options?.maxSide ?? DEFAULT_MAX_SIDE;
+  requirePositiveInt("shrinkImage", maxSide, "maxSide");
+  return { kind: "maxSide", maxSide };
+}
+
+function specToResizeOptions(spec: ShrinkResizeSpec): ResizeOptions {
+  if (spec.kind === "maxSide") {
+    return { maxSide: spec.maxSide };
+  }
+  return spec.gravity === undefined
+    ? { width: spec.width, height: spec.height, fit: spec.fit }
+    : { width: spec.width, height: spec.height, fit: spec.fit, gravity: spec.gravity };
+}
+
+function planDisplayResize(
+  displayW: number,
+  displayH: number,
+  spec: ShrinkResizeSpec,
+): {
+  readonly dstW: number;
+  readonly dstH: number;
+  readonly crop: CropRect;
+  readonly needsTransform: boolean;
+} {
+  const plan = resolveResizePlan(displayW, displayH, specToResizeOptions(spec));
+  const full =
+    plan.crop.x === 0 &&
+    plan.crop.y === 0 &&
+    plan.crop.width === displayW &&
+    plan.crop.height === displayH;
+  return {
+    dstW: plan.dstW,
+    dstH: plan.dstH,
+    crop: plan.crop,
+    needsTransform: !full || plan.dstW !== displayW || plan.dstH !== displayH,
+  };
+}
+
+function planFileSpaceResize(
+  fileW: number,
+  fileH: number,
+  orientation: number,
+  spec: ShrinkResizeSpec,
+): {
+  readonly displayW: number;
+  readonly displayH: number;
+  readonly fileDstW: number;
+  readonly fileDstH: number;
+  readonly fileCrop: CropRect;
+  readonly needsTransform: boolean;
+} {
+  const swap = orientation >= 5 && orientation <= 8;
+  const displayW = swap ? fileH : fileW;
+  const displayH = swap ? fileW : fileH;
+  const plan = planDisplayResize(displayW, displayH, spec);
+  const fileCrop = mapCropToFileOrder(fileW, fileH, plan.crop, orientation);
+  return {
+    displayW,
+    displayH,
+    fileDstW: swap ? plan.dstH : plan.dstW,
+    fileDstH: swap ? plan.dstW : plan.dstH,
+    fileCrop,
+    needsTransform: plan.needsTransform,
+  };
+}
+
+function scaleCropRect(
+  crop: CropRect,
+  origW: number,
+  origH: number,
+  scaledW: number,
+  scaledH: number,
+): CropRect {
+  if (origW === scaledW && origH === scaledH) {
+    return crop;
+  }
+  const w = Math.max(1, Math.min(scaledW, Math.round((crop.width * scaledW) / origW)));
+  const h = Math.max(1, Math.min(scaledH, Math.round((crop.height * scaledH) / origH)));
+  const x = Math.max(0, Math.min(scaledW - w, Math.round((crop.x * scaledW) / origW)));
+  const y = Math.max(0, Math.min(scaledH - h, Math.round((crop.y * scaledH) / origH)));
+  return { x, y, width: w, height: h };
+}
+
 export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkResult {
   validateDecodeLimits("shrinkImage", options);
   validateKeepMetadata("shrinkImage", options?.keepMetadata);
-  const maxSide = options?.maxSide ?? DEFAULT_MAX_SIDE;
+  const resizeSpec = parseShrinkResizeSpec(options);
   const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BYTES;
-  requirePositiveInt("shrinkImage", maxSide, "maxSide");
   requirePositiveInt("shrinkImage", maxBytes, "maxBytes");
 
   const formatOpt = options?.format ?? "auto";
@@ -405,14 +553,22 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
     const ctx: ShrinkContext = {
       formatOpt,
       quality,
-      maxSide,
+      resizeSpec,
       maxBytes,
       maxPixels: options?.maxPixels,
       metadata,
       orientation,
       skipLossless: false,
     };
+    const ihdr = chunks[0];
+    const header = ihdr !== undefined && ihdr.type === "IHDR" ? parsePngIhdr(ihdr.data) : undefined;
     if (isAnimatedPngChunks(chunks)) {
+      if (header !== undefined) {
+        const plan = planFileSpaceResize(header.width, header.height, orientation, resizeSpec);
+        if (plan.needsTransform) {
+          return shrinkApngStreaming(chunks, header.width, header.height, plan, ctx);
+        }
+      }
       const fileOrder = decodeApngFromChunks(chunks, pngIgnoreOrientation(options));
       const still = displayFrame(fileOrder.frames[0], orientation, "APNG has no frames");
       return shrinkDecoded(
@@ -423,10 +579,11 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
         ctx,
       );
     }
-    const ihdr = chunks[0];
-    const header = ihdr !== undefined && ihdr.type === "IHDR" ? parsePngIhdr(ihdr.data) : undefined;
-    if (header !== undefined && Math.max(header.width, header.height) > ctx.maxSide) {
-      return shrinkPngStreaming(chunks, ctx);
+    if (header !== undefined) {
+      const plan = planFileSpaceResize(header.width, header.height, orientation, resizeSpec);
+      if (plan.needsTransform) {
+        return shrinkPngStreaming(chunks, plan, ctx);
+      }
     }
     const png16 = header?.bitDepth === 16;
     const fileOrder = decodePngFromChunks(chunks, pngIgnoreOrientation(options));
@@ -444,7 +601,7 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
   const ctx: ShrinkContext = {
     formatOpt,
     quality,
-    maxSide,
+    resizeSpec,
     maxBytes,
     maxPixels: options?.maxPixels,
     metadata,
@@ -453,6 +610,16 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
   };
 
   if (inputFormat === "gif") {
+    if (bytes.length >= 10 && gifHasMultipleImages(bytes)) {
+      const gifW = (bytes[6] ?? 0) | ((bytes[7] ?? 0) << 8);
+      const gifH = (bytes[8] ?? 0) | ((bytes[9] ?? 0) << 8);
+      if (gifW > 0 && gifH > 0) {
+        const plan = planDisplayResize(gifW, gifH, resizeSpec);
+        if (plan.needsTransform) {
+          return shrinkGifStreaming(bytes, plan, ctx);
+        }
+      }
+    }
     const decoded = decodeGif(bytes, decodeOpts(options));
     return shrinkDecoded(
       bytes,
@@ -466,7 +633,130 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
   return shrinkJpeg(bytes, ctx);
 }
 
-function shrinkPngStreaming(chunks: readonly PngChunk[], ctx: ShrinkContext): ShrinkResult {
+function shrinkApngStreaming(
+  chunks: readonly PngChunk[],
+  fileW: number,
+  fileH: number,
+  plan: ReturnType<typeof planFileSpaceResize>,
+  ctx: ShrinkContext,
+): ShrinkResult {
+  const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
+  const outFormat: OutputFormat =
+    ctx.formatOpt === "jpeg" || ctx.formatOpt === "gif" ? ctx.formatOpt : "png";
+  const fileResizeOpts: ResizeOptions = {
+    width: plan.fileDstW,
+    height: plan.fileDstH,
+    crop: plan.fileCrop,
+  };
+
+  if (outFormat === "jpeg") {
+    // Forced to JPEG: stream only frame 0 straight through the row resizer.
+    return shrinkPngStreaming(chunks, plan, ctx);
+  }
+
+  const frames: PixelBuffer[] = [];
+  const delays: number[] = [];
+  const info = decodeApngChunksToFrames(
+    chunks,
+    limits === undefined ? { orientation: "ignore" } : { ...limits, orientation: "ignore" },
+    (canvasFrame, delay) => {
+      const resized =
+        canvasFrame.width === fileW && canvasFrame.height === fileH
+          ? resize(canvasFrame, fileResizeOpts)
+          : resize(canvasFrame, specToResizeOptions(ctx.resizeSpec));
+      frames.push(applyOrientation(resized, ctx.orientation));
+      delays.push(delay);
+    },
+  );
+  if (frames.length <= 1) {
+    const first = frames[0];
+    if (first === undefined) {
+      throw namedError("shrinkImage", "APNG has no frames");
+    }
+    const encoded = encodeStillToBudget(
+      first,
+      outFormat,
+      ctx.quality,
+      ctx.maxBytes,
+      bakeOrientation(ctx.metadata),
+    );
+    return {
+      bytes: encoded.bytes,
+      format: outFormat,
+      width: encoded.width,
+      height: encoded.height,
+      animated: false,
+      lossless: false,
+    };
+  }
+  return encodeResizedAnimationToBudget(
+    frames,
+    convertDelays("png", outFormat, delays),
+    info.loop,
+    outFormat,
+    ctx,
+  );
+}
+
+function shrinkGifStreaming(
+  bytes: Uint8Array,
+  plan: ReturnType<typeof planDisplayResize>,
+  ctx: ShrinkContext,
+): ShrinkResult {
+  const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
+  const outFormat: OutputFormat =
+    ctx.formatOpt === "jpeg" || ctx.formatOpt === "png" ? ctx.formatOpt : "gif";
+  const resizeOpts: ResizeOptions = {
+    width: plan.dstW,
+    height: plan.dstH,
+    crop: plan.crop,
+  };
+
+  const frames: PixelBuffer[] = [];
+  const delays: number[] = [];
+  const info = decodeGifFrames(bytes, limits, (canvasFrame, delay) => {
+    if (outFormat === "jpeg" && frames.length >= 1) {
+      return;
+    }
+    frames.push(resize(canvasFrame, resizeOpts));
+    delays.push(delay);
+  });
+
+  if (outFormat === "jpeg" || frames.length <= 1) {
+    const first = frames[0];
+    if (first === undefined) {
+      throw namedError("shrinkImage", "GIF has no frames");
+    }
+    const encoded = encodeStillToBudget(
+      first,
+      outFormat,
+      ctx.quality,
+      ctx.maxBytes,
+      bakeOrientation(ctx.metadata),
+    );
+    return {
+      bytes: encoded.bytes,
+      format: outFormat,
+      width: encoded.width,
+      height: encoded.height,
+      animated: false,
+      lossless: false,
+    };
+  }
+  return encodeResizedAnimationToBudget(
+    frames,
+    convertDelays("gif", outFormat, delays),
+    info.loop,
+    outFormat,
+    ctx,
+  );
+}
+
+function shrinkPngStreaming(
+  chunks: readonly PngChunk[],
+  plan: ReturnType<typeof planFileSpaceResize>,
+  ctx: ShrinkContext,
+): ShrinkResult {
   const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
   const state: {
     resizer: RowResizer | undefined;
@@ -494,14 +784,14 @@ function shrinkPngStreaming(chunks: readonly PngChunk[], ctx: ShrinkContext): Sh
     limits,
     (info) => {
       state.width = info.width;
-      const fileFit = fitSize(info.width, info.height, ctx.maxSide);
       state.resizer = createRowResizer(
         info.width,
         info.height,
-        fileFit.width,
-        fileFit.height,
+        plan.fileDstW,
+        plan.fileDstH,
         "lanczos3",
         info.opaque,
+        plan.fileCrop,
       );
       const pixelCount = info.width * info.height;
       state.flatnessStep =
@@ -588,13 +878,13 @@ function pickJpegDecodeScale(
   dstW: number,
   dstH: number,
 ): JpegDecodeScale {
-  if (Math.ceil(srcW / 8) >= dstW && Math.ceil(srcH / 8) >= dstH) {
+  if (Math.floor(srcW / 8) >= dstW && Math.floor(srcH / 8) >= dstH) {
     return "1/8";
   }
-  if (Math.ceil(srcW / 4) >= dstW && Math.ceil(srcH / 4) >= dstH) {
+  if (Math.floor(srcW / 4) >= dstW && Math.floor(srcH / 4) >= dstH) {
     return "1/4";
   }
-  if (Math.ceil(srcW / 2) >= dstW && Math.ceil(srcH / 2) >= dstH) {
+  if (Math.floor(srcW / 2) >= dstW && Math.floor(srcH / 2) >= dstH) {
     return "1/2";
   }
   return "1/1";
@@ -605,39 +895,48 @@ function shrinkJpeg(bytes: Uint8Array, ctx: ShrinkContext): ShrinkResult {
   const header = peekJpegHeader(bytes, ctx.maxPixels);
   const outFormat: OutputFormat =
     ctx.formatOpt === "png" || ctx.formatOpt === "gif" ? ctx.formatOpt : "jpeg";
-  const swap = ctx.orientation >= 5 && ctx.orientation <= 8;
-  const displayW = swap ? header.height : header.width;
-  const displayH = swap ? header.width : header.height;
-  const longSide = header.width > header.height ? header.width : header.height;
+  const plan = planFileSpaceResize(header.width, header.height, ctx.orientation, ctx.resizeSpec);
 
-  if (!ctx.skipLossless && longSide <= ctx.maxSide && outFormat === "jpeg") {
+  if (!ctx.skipLossless && !plan.needsTransform && outFormat === "jpeg") {
     const rewritten = transcodeJpeg(bytes, jpegTranscodeOptions(limits, ctx.metadata));
     if (rewritten.length <= ctx.maxBytes) {
       return {
         bytes: rewritten,
         format: "jpeg",
-        width: displayW,
-        height: displayH,
+        width: plan.displayW,
+        height: plan.displayH,
         animated: false,
         lossless: true,
       };
     }
   }
 
-  const fileFit = fitSize(header.width, header.height, ctx.maxSide);
-  const scale = pickJpegDecodeScale(header.width, header.height, fileFit.width, fileFit.height);
+  const scale = pickJpegDecodeScale(
+    plan.fileCrop.width,
+    plan.fileCrop.height,
+    plan.fileDstW,
+    plan.fileDstH,
+  );
   const state: { resizer: RowResizer | undefined } = { resizer: undefined };
   decodeJpegToRows(
     bytes,
     limits === undefined ? { scale } : { ...limits, scale },
     (info) => {
+      const scaledCrop = scaleCropRect(
+        plan.fileCrop,
+        header.width,
+        header.height,
+        info.width,
+        info.height,
+      );
       state.resizer = createRowResizer(
         info.width,
         info.height,
-        fileFit.width,
-        fileFit.height,
+        plan.fileDstW,
+        plan.fileDstH,
         "lanczos3",
         true,
+        scaledCrop,
       );
     },
     (_y, rgbaRow) => {
@@ -704,16 +1003,11 @@ function shrinkDecoded(
 ): ShrinkResult {
   const animated = animation !== undefined && animation.frames.length > 1;
   const outFormat = chooseOutputFormat(still, inputFormat, ctx.formatOpt, animated);
-  const longSide = still.width > still.height ? still.width : still.height;
+  const plan = planDisplayResize(still.width, still.height, ctx.resizeSpec);
   const sameContainer = outFormat === inputFormat;
   const keepAnimation = animated && (outFormat === "gif" || outFormat === "png");
 
-  if (
-    !ctx.skipLossless &&
-    longSide <= ctx.maxSide &&
-    sameContainer &&
-    (!animated || keepAnimation)
-  ) {
+  if (!ctx.skipLossless && !plan.needsTransform && sameContainer && (!animated || keepAnimation)) {
     const rewritten =
       animation !== undefined &&
       animation.frames.length > 1 &&
@@ -736,7 +1030,7 @@ function shrinkDecoded(
     return encodeAnimationToBudget(animation, outFormat, ctx);
   }
 
-  const fitted = resize(still, { maxSide: ctx.maxSide });
+  const fitted = resize(still, specToResizeOptions(ctx.resizeSpec));
   const encoded = encodeStillToBudget(
     fitted,
     outFormat,
@@ -987,9 +1281,21 @@ function encodeAnimationToBudget(
   format: "gif" | "png",
   ctx: ShrinkContext,
 ): ShrinkResult {
-  let frames = resizeFrames(animation.frames, ctx.maxSide, ctx.maxPixels);
-  let delays = convertDelays(animation.format, format, animation.delays);
-  const loop = animation.loop;
+  const opts = specToResizeOptions(ctx.resizeSpec);
+  const frames = resizeFramesWithOptions(animation.frames, opts, ctx.maxPixels);
+  const delays = convertDelays(animation.format, format, animation.delays);
+  return encodeResizedAnimationToBudget(frames, delays, animation.loop, format, ctx);
+}
+
+function encodeResizedAnimationToBudget(
+  initialFrames: PixelBuffer[],
+  initialDelays: number[],
+  loop: number | undefined,
+  format: "gif" | "png",
+  ctx: ShrinkContext,
+): ShrinkResult {
+  let frames = initialFrames;
+  let delays = initialDelays;
   const meta = format === "png" ? bakeOrientation(ctx.metadata) : undefined;
 
   for (;;) {
@@ -1017,7 +1323,7 @@ function encodeAnimationToBudget(
     if (next === undefined) {
       throw cannotFit(first, ctx.maxBytes);
     }
-    frames = resizeFrames(frames, next, ctx.maxPixels);
+    frames = resizeFramesWithOptions(frames, { maxSide: next }, ctx.maxPixels);
   }
 }
 
@@ -1211,24 +1517,24 @@ function convertDelays(
   return out;
 }
 
-function resizeFrames(
+function resizeFramesWithOptions(
   frames: readonly PixelBuffer[],
-  maxSide: number,
+  options: ResizeOptions,
   maxPixels: number | undefined,
 ): PixelBuffer[] {
   const first = frames[0];
   if (first === undefined) {
     return [];
   }
-  const fit = fitSize(first.width, first.height, maxSide);
-  checkDimensions("resize", fit.width, fit.height, maxPixels ?? DEFAULT_MAX_PIXELS, frames.length);
+  const plan = resolveResizePlan(first.width, first.height, options);
+  checkDimensions("resize", plan.dstW, plan.dstH, maxPixels ?? DEFAULT_MAX_PIXELS, frames.length);
   const out: PixelBuffer[] = [];
   for (let i = 0; i < frames.length; i++) {
     const frame = frames[i];
     if (frame === undefined) {
       continue;
     }
-    out.push(resize(frame, { maxSide }));
+    out.push(resize(frame, options));
   }
   return out;
 }

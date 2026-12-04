@@ -99,7 +99,7 @@ How it shares code: there is **one** marker parser — `decodeJpegCoefficients` 
 
 ## Hardening & scaled decode (2026-12)
 
-- **Scaled DCT decode (`scale: "1/1" | "1/2" | "1/4" | "1/8"`):** 4×4 (`idct4`), 2×2 (`idct2`), and DC-only (`1/8`) inverse DCTs match `djpeg -scale` and power `shrinkImage` when shrinking far below source dimensions (e.g., 21 MP → 192 px avatar in ~80 ms / +9 MB). Progressive `1/8` allocates 1 `Int16`/block and skips pure-AC scans (`ss > 0`), which is spec-safe because ITU-T T.81 forbids mixing DC and AC in a progressive scan (`ss === 0` requires `se === 0`, now enforced).
+- **Scaled DCT decode (`scale: "1/1" | "1/2" | "1/4" | "1/8"`):** 4×4 (`idct4`), 2×2 (`idct2`), and DC-only (`1/8`) inverse DCTs match `djpeg -scale` and power `shrinkImage` when shrinking far below source dimensions (e.g., 21 MP → 192×192 cover avatar in ~80 ms / +7 MB). Progressive `1/8` allocates 1 `Int16`/block and skips pure-AC scans (`ss > 0`, spec-safe because ITU-T T.81 enforces `ss === 0 => se === 0`). Progressive `1/2` and `1/4` store compact kept coefficients (16 or 4 `Int16`/block) plus a 64-bit per-block non-zero bitmask (`2 × Uint32`, 8 B/block) so AC refinement scans stay 100% bitstream-exact while dropping 21 MP progressive → 2048 px extra RSS from +87 MB to **+44 MB**.
 - **Shared entropy scanner (`skipJpegEntropy`):** One scanner handles `0xFF 0x00` stuffing and `0xFF+ 0xD0..0xD7` fill-padded restart markers for both `decode.ts` and `stripJpegMetadata` (fixing `expected marker` on fill-padded RST markers during lossless metadata stripping).
 - **Strict header checks:** Reject duplicate component IDs in SOF and SOS, invalid DHT class (`tc > 1`) or `nsym > 256`, and cap APP2 ICC segment collection at 255 chunks.
 

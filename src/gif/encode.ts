@@ -1,9 +1,9 @@
 import type { PixelBuffer } from "../pixels.ts";
 import { rgbaKey } from "../png/color.ts";
 import {
+  buildOpaquePalette,
   indexPalette,
   nearestPaletteIndex,
-  quantizeToPalette,
   type PaletteIndex,
 } from "../png/quantize.ts";
 import { gifError } from "./error.ts";
@@ -160,107 +160,8 @@ function uniqueOpaqueColors(data: Uint8Array): number[] {
   return colors;
 }
 
-function extractOpaqueRgba(data: Uint8Array): Uint8Array {
-  const n = (data.length / 4) | 0;
-  const out = new Uint8Array(data.length);
-  let w = 0;
-  for (let p = 0; p < n; p++) {
-    const i = p * 4;
-    if (isTransparentAlpha(data[i + 3] ?? 0)) {
-      continue;
-    }
-    out[w] = data[i] ?? 0;
-    out[w + 1] = data[i + 1] ?? 0;
-    out[w + 2] = data[i + 2] ?? 0;
-    out[w + 3] = 255;
-    w += 4;
-  }
-  return out.subarray(0, w);
-}
-
-function mostFrequentOpaque(buffers: readonly Uint8Array[]): number | undefined {
-  const counts = new Map<number, number>();
-  let best: number | undefined;
-  let bestN = 0;
-  for (let b = 0; b < buffers.length; b++) {
-    const data = buffers[b];
-    if (data === undefined) {
-      continue;
-    }
-    const n = (data.length / 4) | 0;
-    for (let p = 0; p < n; p++) {
-      const i = p * 4;
-      if (isTransparentAlpha(data[i + 3] ?? 0)) {
-        continue;
-      }
-      const key = rgbKey(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0);
-      const next = (counts.get(key) ?? 0) + 1;
-      counts.set(key, next);
-      if (next > bestN) {
-        bestN = next;
-        best = key;
-      }
-    }
-  }
-  return best;
-}
-
 function quantizeOpaqueColors(buffers: readonly Uint8Array[], maxOpaque: number): number[] {
-  const unique: number[] = [];
-  const seen = new Map<number, number>();
-  for (let b = 0; b < buffers.length; b++) {
-    const data = buffers[b];
-    if (data === undefined) {
-      continue;
-    }
-    const colors = uniqueOpaqueColors(data);
-    for (let i = 0; i < colors.length; i++) {
-      const key = colors[i];
-      if (key === undefined || seen.has(key)) {
-        continue;
-      }
-      seen.set(key, unique.length);
-      unique.push(key);
-    }
-  }
-  if (unique.length <= maxOpaque) {
-    return unique;
-  }
-  if (maxOpaque <= 1) {
-    const best = mostFrequentOpaque(buffers);
-    return best === undefined ? [] : [best];
-  }
-
-  const parts: Uint8Array[] = [];
-  let total = 0;
-  for (let b = 0; b < buffers.length; b++) {
-    const data = buffers[b];
-    if (data === undefined) {
-      continue;
-    }
-    const opaque = extractOpaqueRgba(data);
-    if (opaque.length === 0) {
-      continue;
-    }
-    parts.push(opaque);
-    total += opaque.length;
-  }
-  if (total === 0) {
-    return [];
-  }
-  const combined = new Uint8Array(total);
-  let o = 0;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (part === undefined) {
-      continue;
-    }
-    combined.set(part, o);
-    o += part.length;
-  }
-  const count = (combined.length / 4) | 0;
-  const quantized = quantizeToPalette(combined, count, 1, maxOpaque);
-  return [...quantized.analysis.palette];
+  return buildOpaquePalette(buffers, maxOpaque, ALPHA_CUTOFF);
 }
 
 function makeColorTable(opaque: readonly number[], hasTrans: boolean): ColorTable {
@@ -313,14 +214,18 @@ function opaqueSet(table: ColorTable): Set<number> {
 }
 
 function canUseTable(data: Uint8Array, table: ColorTable): boolean {
-  if (hasTransparentPixels(data) && table.transparentIndex === undefined) {
-    return false;
-  }
+  const allowTrans = table.transparentIndex !== undefined;
   const allowed = opaqueSet(table);
-  const unique = uniqueOpaqueColors(data);
-  for (let i = 0; i < unique.length; i++) {
-    const color = unique[i];
-    if (color === undefined || !allowed.has(color)) {
+  const n = (data.length / 4) | 0;
+  for (let p = 0; p < n; p++) {
+    const i = p * 4;
+    if (isTransparentAlpha(data[i + 3] ?? 0)) {
+      if (!allowTrans) {
+        return false;
+      }
+      continue;
+    }
+    if (!allowed.has(rgbKey(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0))) {
       return false;
     }
   }
@@ -396,20 +301,13 @@ function indexesFromRgba(
   const lookup = opaqueLookup(table);
 
   if (dither === "none") {
-    const cache = new Map<number, number>();
     for (let p = 0; p < n; p++) {
       const i = p * 4;
       if (isTransparentAlpha(data[i + 3] ?? 0)) {
         out[p] = transparentIndex ?? 0;
         continue;
       }
-      const key = rgbKey(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0);
-      let index = cache.get(key);
-      if (index === undefined) {
-        index = nearestOpaqueIndex(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0, lookup);
-        cache.set(key, index);
-      }
-      out[p] = index;
+      out[p] = nearestOpaqueIndex(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0, lookup);
     }
     return out;
   }

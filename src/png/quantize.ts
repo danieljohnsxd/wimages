@@ -217,11 +217,15 @@ function medianCut(bins: RgbaBin[], maxColors: number): RgbaBin[][] {
   return leaves.map((leaf) => leaf.bins);
 }
 
+const PALETTE_CACHE_BITS = 12;
+const PALETTE_CACHE_SIZE = 1 << PALETTE_CACHE_BITS;
+const PALETTE_CACHE_MASK = PALETTE_CACHE_SIZE - 1;
+
 /**
  * Exact nearest palette entry (squared RGBA distance, ties → lowest index).
  * Entries are visited in red order outward from `r` and the walk stops once
- * the red gap alone exceeds the best distance, so a 256-entry search touches a
- * few dozen entries instead of all of them.
+ * the red gap alone exceeds the best distance, backed by a small direct-mapped
+ * exact cache for O(1) repeat hits (including during Floyd–Steinberg dithering).
  */
 export type PaletteIndex = {
   /** Palette indexes sorted by red, then index. */
@@ -230,6 +234,9 @@ export type PaletteIndex = {
   readonly g: Int32Array;
   readonly b: Int32Array;
   readonly a: Int32Array;
+  readonly ignoreAlpha: boolean;
+  readonly cacheKey: Int32Array;
+  readonly cacheVal: Uint16Array;
 };
 
 export function indexPalette(
@@ -266,7 +273,10 @@ export function indexPalette(
     a[i] = ignoreAlpha ? 0 : color & 0xff;
   }
   order.sort((x, y) => (r[x] ?? 0) - (r[y] ?? 0) || x - y);
-  return { order, r, g, b, a };
+  const cacheKey = new Int32Array(PALETTE_CACHE_SIZE);
+  cacheKey.fill(-1);
+  const cacheVal = new Uint16Array(PALETTE_CACHE_SIZE);
+  return { order, r, g, b, a, ignoreAlpha, cacheKey, cacheVal };
 }
 
 export function nearestPaletteIndex(
@@ -276,14 +286,30 @@ export function nearestPaletteIndex(
   a: number,
   index: PaletteIndex,
 ): number {
-  const { order } = index;
+  // Fast O(1) exact cache for opaque / ignoreAlpha queries (24-bit non-negative key).
+  const useCache = index.ignoreAlpha || a === 255;
+  let key = 0;
+  let slot = 0;
+  if (useCache) {
+    key = (r << 16) | (g << 8) | b;
+    slot = (Math.imul(key, 2654435761) >>> (32 - PALETTE_CACHE_BITS)) & PALETTE_CACHE_MASK;
+    if (index.cacheKey[slot] === key) {
+      return index.cacheVal[slot] ?? 0;
+    }
+  }
+
+  const order = index.order;
+  const pr = index.r;
+  const pg = index.g;
+  const pb = index.b;
+  const pa = index.a;
   const n = order.length;
   // First entry with red ≥ r.
   let lo = 0;
   let hi = n;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if ((index.r[order[mid] ?? 0] ?? 0) < r) {
+    if ((pr[order[mid] ?? 0] ?? 0) < r) {
       lo = mid + 1;
     } else {
       hi = mid;
@@ -291,35 +317,49 @@ export function nearestPaletteIndex(
   }
   let best = order[0] ?? 0;
   let bestDist = Infinity;
-  const consider = (k: number): boolean => {
-    const i = order[k] ?? 0;
-    const dr = r - (index.r[i] ?? 0);
-    if (dr * dr > bestDist) {
-      return false;
-    }
-    const dg = g - (index.g[i] ?? 0);
-    const db = b - (index.b[i] ?? 0);
-    const da = a - (index.a[i] ?? 0);
-    const dist = dr * dr + dg * dg + db * db + da * da;
-    if (dist < bestDist || (dist === bestDist && i < best)) {
-      bestDist = dist;
-      best = i;
-    }
-    return true;
-  };
   let up = lo;
   let down = lo - 1;
   while (up < n || down >= 0) {
-    if (up < n && !consider(up)) {
-      up = n;
-    } else {
-      up += 1;
+    if (up < n) {
+      const i = order[up] ?? 0;
+      const dr = r - (pr[i] ?? 0);
+      const dr2 = dr * dr;
+      if (dr2 > bestDist) {
+        up = n;
+      } else {
+        const dg = g - (pg[i] ?? 0);
+        const db = b - (pb[i] ?? 0);
+        const da = a - (pa[i] ?? 0);
+        const dist = dr2 + dg * dg + db * db + da * da;
+        if (dist < bestDist || (dist === bestDist && i < best)) {
+          bestDist = dist;
+          best = i;
+        }
+        up += 1;
+      }
     }
-    if (down >= 0 && !consider(down)) {
-      down = -1;
-    } else {
-      down -= 1;
+    if (down >= 0) {
+      const i = order[down] ?? 0;
+      const dr = r - (pr[i] ?? 0);
+      const dr2 = dr * dr;
+      if (dr2 > bestDist) {
+        down = -1;
+      } else {
+        const dg = g - (pg[i] ?? 0);
+        const db = b - (pb[i] ?? 0);
+        const da = a - (pa[i] ?? 0);
+        const dist = dr2 + dg * dg + db * db + da * da;
+        if (dist < bestDist || (dist === bestDist && i < best)) {
+          bestDist = dist;
+          best = i;
+        }
+        down -= 1;
+      }
     }
+  }
+  if (useCache) {
+    index.cacheKey[slot] = key;
+    index.cacheVal[slot] = best;
   }
   return best;
 }
@@ -387,6 +427,80 @@ function remapToPalette(
   return out;
 }
 
+function paletteFromLeaves(leaves: readonly RgbaBin[][]): number[] {
+  const palette: number[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < leaves.length; i++) {
+    const leaf = leaves[i];
+    if (leaf === undefined || leaf.length === 0) {
+      continue;
+    }
+    const key = averageColor(leaf);
+    if (!seen.has(key)) {
+      seen.add(key);
+      palette.push(key);
+    }
+  }
+  return palette;
+}
+
+/**
+ * Build an opaque RGBA palette (at most `maxColors`) directly across one or
+ * more RGBA buffers without materializing concatenated copies or remapping
+ * pixels. Matches `quantizeToPalette` on extracted opaque pixels.
+ */
+export function buildOpaquePalette(
+  buffers: readonly Uint8Array[],
+  maxColors: number,
+  alphaCutoff = 128,
+): number[] {
+  if (maxColors < 1) {
+    return [];
+  }
+  const bins = new Map<number, RgbaBin>();
+  for (let bi = 0; bi < buffers.length; bi++) {
+    const data = buffers[bi];
+    if (data === undefined) {
+      continue;
+    }
+    const n = (data.length / 4) | 0;
+    for (let p = 0; p < n; p++) {
+      const i = p * 4;
+      if ((data[i + 3] ?? 0) < alphaCutoff) {
+        continue;
+      }
+      const r = data[i] ?? 0;
+      const g = data[i + 1] ?? 0;
+      const b = data[i + 2] ?? 0;
+      const key = rgbaKey(r, g, b, 255);
+      const existing = bins.get(key);
+      if (existing !== undefined) {
+        existing.count += 1;
+      } else {
+        bins.set(key, { r, g, b, a: 255, count: 1, index: 0 });
+      }
+    }
+  }
+  if (bins.size === 0) {
+    return [];
+  }
+  if (bins.size <= maxColors) {
+    return [...bins.keys()];
+  }
+  if (maxColors === 1) {
+    let bestKey = 0;
+    let bestCount = -1;
+    for (const [k, bin] of bins) {
+      if (bin.count > bestCount) {
+        bestCount = bin.count;
+        bestKey = k;
+      }
+    }
+    return [bestKey];
+  }
+  return paletteFromLeaves(medianCut([...bins.values()], maxColors));
+}
+
 export function quantizeToPalette(
   data: Uint8Array,
   width: number,
@@ -410,20 +524,7 @@ export function quantizeToPalette(
     };
   }
 
-  const leaves = medianCut([...bins.values()], maxColors);
-  const palette: number[] = [];
-  const seen = new Map<number, number>();
-  for (let i = 0; i < leaves.length; i++) {
-    const leaf = leaves[i];
-    if (leaf === undefined || leaf.length === 0) {
-      continue;
-    }
-    const key = averageColor(leaf);
-    if (!seen.has(key)) {
-      seen.set(key, palette.length);
-      palette.push(key);
-    }
-  }
+  const palette = paletteFromLeaves(medianCut([...bins.values()], maxColors));
 
   return {
     data: remapToPalette(data, pixelCount, palette, bins),

@@ -21,7 +21,9 @@ import {
 } from "./huffman.ts";
 import {
   decodeAcFirst,
+  decodeAcFirstCompact,
   decodeAcRefine,
+  decodeAcRefineCompact,
   decodeDcFirst,
   decodeDcRefine,
   resetProgressiveScan,
@@ -119,6 +121,8 @@ type Component = {
   scanBlocksW: number;
   scanBlocksH: number;
   coeffs: Int16Array;
+  /** 64-bit per-block non-zero bitmask for compact 1/2 and 1/4 progressive decode. */
+  nzMask: Uint32Array;
 };
 
 type StripComponent = {
@@ -178,6 +182,36 @@ function clamp8(x: number): number {
 const ZZ4_SRC = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 17, 18, 24]);
 const ZZ4_DST = new Uint8Array([0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]);
 const ZZ4_NAT = new Uint8Array([0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 25, 18, 11, 19, 26, 27]);
+const ZZ2_SRC = new Uint8Array([0, 1, 2, 4]);
+const ZZ2_NAT = new Uint8Array([0, 1, 8, 9]);
+
+function buildZzMap(src: Uint8Array): Int8Array {
+  const map = new Int8Array(64);
+  map.fill(-1);
+  for (let i = 0; i < src.length; i++) {
+    const k = src[i];
+    if (k !== undefined) {
+      map[k] = i;
+    }
+  }
+  return map;
+}
+
+const ZZ4_MAP = buildZzMap(ZZ4_SRC);
+const ZZ2_MAP = buildZzMap(ZZ2_SRC);
+
+function coeffStrideForScale(scaleDenom: 1 | 2 | 4 | 8): number {
+  if (scaleDenom === 8) {
+    return 1;
+  }
+  if (scaleDenom === 4) {
+    return 4;
+  }
+  if (scaleDenom === 2) {
+    return 16;
+  }
+  return 64;
+}
 
 function dequantIdct(zz: ArrayLike<number>, quant: Uint16Array, scratch: Float64Array): void {
   scratch.fill(0);
@@ -198,11 +232,38 @@ function dequantIdct4(zz: ArrayLike<number>, quant: Uint16Array, scratch: Float6
   idct4(scratch);
 }
 
+function dequantIdct4Compact(
+  coeffs: Int16Array,
+  base: number,
+  quant: Uint16Array,
+  scratch: Float64Array,
+): void {
+  for (let i = 0; i < 16; i++) {
+    const dst = ZZ4_DST[i]!;
+    const nat = ZZ4_NAT[i]!;
+    scratch[dst] = (coeffs[base + i] ?? 0) * (quant[nat] ?? 1);
+  }
+  idct4(scratch);
+}
+
 function dequantIdct2(zz: ArrayLike<number>, quant: Uint16Array, scratch: Float64Array): void {
   scratch[0] = (zz[0] ?? 0) * (quant[0] ?? 1);
   scratch[1] = (zz[1] ?? 0) * (quant[1] ?? 1);
   scratch[2] = (zz[2] ?? 0) * (quant[8] ?? 1);
   scratch[3] = (zz[4] ?? 0) * (quant[9] ?? 1);
+  idct2(scratch);
+}
+
+function dequantIdct2Compact(
+  coeffs: Int16Array,
+  base: number,
+  quant: Uint16Array,
+  scratch: Float64Array,
+): void {
+  scratch[0] = (coeffs[base] ?? 0) * (quant[ZZ2_NAT[0]!] ?? 1);
+  scratch[1] = (coeffs[base + 1] ?? 0) * (quant[ZZ2_NAT[1]!] ?? 1);
+  scratch[2] = (coeffs[base + 2] ?? 0) * (quant[ZZ2_NAT[2]!] ?? 1);
+  scratch[3] = (coeffs[base + 3] ?? 0) * (quant[ZZ2_NAT[3]!] ?? 1);
   idct2(scratch);
 }
 
@@ -316,6 +377,7 @@ function parseSof(payload: Uint8Array, progressive: boolean, maxPixels: number |
     scanBlocksW: c.scanBlocksW,
     scanBlocksH: c.scanBlocksH,
     coeffs: new Int16Array(0),
+    nzMask: new Uint32Array(0),
   }));
   return {
     width: sof.width,
@@ -329,12 +391,22 @@ function parseSof(payload: Uint8Array, progressive: boolean, maxPixels: number |
   };
 }
 
-/** Coeff store is one Int16 per sample (or 1 per block when `dcOnly`); allocate on first scan. */
-function ensureCoeffBuffers(frame: Frame, dcOnly = false): void {
-  const stride = dcOnly ? 1 : 64;
+/**
+ * Allocate per-component coefficient storage on the first scan.
+ * Compact storage for scaled progressive decode: 1 Int16/block at 1/8,
+ * 4 Int16 + 8 B non-zero mask at 1/4, 16 Int16 + 8 B non-zero mask at 1/2,
+ * and full 64 Int16/block at 1/1.
+ */
+function ensureCoeffBuffers(frame: Frame, scaleDenom: 1 | 2 | 4 | 8): void {
+  const stride = coeffStrideForScale(scaleDenom);
+  const needMask = frame.progressive && (scaleDenom === 2 || scaleDenom === 4);
   for (const c of frame.components) {
     if (c.coeffs.length === 0) {
-      c.coeffs = new Int16Array(c.blocksW * c.blocksH * stride);
+      const blocks = c.blocksW * c.blocksH;
+      c.coeffs = new Int16Array(blocks * stride);
+      if (needMask) {
+        c.nzMask = new Uint32Array(blocks * 2);
+      }
     }
   }
 }
@@ -434,14 +506,14 @@ function decodeScan(
   dcTables: Array<HuffmanDecode | undefined>,
   acTables: Array<HuffmanDecode | undefined>,
   restartInterval: number,
-  dcOnly = false,
+  scaleDenom: 1 | 2 | 4 | 8 = 1,
 ): number {
-  ensureCoeffBuffers(frame, dcOnly);
+  ensureCoeffBuffers(frame, scaleDenom);
   const sos = parseSosHeader(data, sosOffset, frame);
   const { scanComps, ss, se, ah, al, kind, dataStart } = sos;
 
   // For 1/8 progressive decode, skip pure-AC scans entirely (DC is always ss=se=0).
-  if (dcOnly && !kind.baseline && ss > 0) {
+  if (scaleDenom === 8 && !kind.baseline && ss > 0) {
     return skipJpegEntropy(data, dataStart);
   }
 
@@ -493,7 +565,7 @@ function decodeScan(
                 acTables,
                 zz,
                 prog,
-                dcOnly,
+                scaleDenom,
               );
             }
           }
@@ -505,7 +577,7 @@ function decodeScan(
         }
         const bx = mcu % comp.scanBlocksW;
         const by = Math.floor(mcu / comp.scanBlocksW);
-        decodeDataUnit(bits, comp, bx, by, kind, dcTables, acTables, zz, prog, dcOnly);
+        decodeDataUnit(bits, comp, bx, by, kind, dcTables, acTables, zz, prog, scaleDenom);
       }
       mcu += 1;
     }
@@ -531,19 +603,48 @@ function decodeDataUnit(
   acTables: Array<HuffmanDecode | undefined>,
   zz: Int32Array,
   prog: ProgressiveScan,
-  dcOnly = false,
+  scaleDenom: 1 | 2 | 4 | 8 = 1,
 ): void {
+  const blockIdx = by * comp.blocksW + bx;
   if (kind.baseline) {
     const dcTab = dcTables[comp.dcTable];
     const acTab = acTables[comp.acTable];
     if (dcTab === undefined || acTab === undefined) {
       throw jpegError("missing a Huffman table");
     }
-    if (dcOnly) {
+    if (scaleDenom === 8) {
       const dc = decodeDc(bits, dcTab, comp.pred);
       comp.pred = dc;
       skipAc(bits, acTab);
-      comp.coeffs[by * comp.blocksW + bx] = dc;
+      comp.coeffs[blockIdx] = dc;
+      return;
+    }
+    if (scaleDenom === 4) {
+      zz[0] = 0;
+      zz[1] = 0;
+      zz[2] = 0;
+      zz[4] = 0;
+      const dc = decodeDc(bits, dcTab, comp.pred);
+      comp.pred = dc;
+      zz[0] = dc;
+      decodeAcScaled(bits, acTab, zz, 4);
+      const base = blockIdx * 4;
+      comp.coeffs[base] = zz[0];
+      comp.coeffs[base + 1] = zz[1];
+      comp.coeffs[base + 2] = zz[2];
+      comp.coeffs[base + 3] = zz[4];
+      return;
+    }
+    if (scaleDenom === 2) {
+      zz.fill(0, 0, 25);
+      const dc = decodeDc(bits, dcTab, comp.pred);
+      comp.pred = dc;
+      zz[0] = dc;
+      decodeAcScaled(bits, acTab, zz, 24);
+      const base = blockIdx * 16;
+      for (let i = 0; i < 16; i++) {
+        comp.coeffs[base + i] = zz[ZZ4_SRC[i]!] ?? 0;
+      }
       return;
     }
     zz.fill(0);
@@ -558,9 +659,8 @@ function decodeDataUnit(
     return;
   }
 
-  if (dcOnly) {
-    const idx = by * comp.blocksW + bx;
-    const slot = comp.coeffs.subarray(idx, idx + 1);
+  if (scaleDenom === 8) {
+    const slot = comp.coeffs.subarray(blockIdx, blockIdx + 1);
     if (kind.dc === "first") {
       const dcTab = dcTables[comp.dcTable];
       if (dcTab === undefined) {
@@ -569,6 +669,36 @@ function decodeDataUnit(
       comp.pred = decodeDcFirst(bits, dcTab, slot, comp.pred, prog.al);
     } else if (kind.dc === "refine") {
       decodeDcRefine(bits, slot, prog.al);
+    }
+    return;
+  }
+
+  if (scaleDenom === 2 || scaleDenom === 4) {
+    const stride = scaleDenom === 2 ? 16 : 4;
+    const base = blockIdx * stride;
+    if (kind.dc === "first") {
+      const dcTab = dcTables[comp.dcTable];
+      if (dcTab === undefined) {
+        throw jpegError("missing a Huffman table");
+      }
+      const slot = comp.coeffs.subarray(base, base + 1);
+      comp.pred = decodeDcFirst(bits, dcTab, slot, comp.pred, prog.al);
+    } else if (kind.dc === "refine") {
+      const slot = comp.coeffs.subarray(base, base + 1);
+      decodeDcRefine(bits, slot, prog.al);
+    }
+    if (kind.ac) {
+      const acTab = acTables[comp.acTable];
+      if (acTab === undefined) {
+        throw jpegError("missing a Huffman table");
+      }
+      const zzMap = scaleDenom === 2 ? ZZ4_MAP : ZZ2_MAP;
+      const maskBase = blockIdx * 2;
+      if (kind.ac === "first") {
+        decodeAcFirstCompact(bits, acTab, comp.coeffs, base, comp.nzMask, maskBase, zzMap, prog);
+      } else {
+        decodeAcRefineCompact(bits, acTab, comp.coeffs, base, comp.nzMask, maskBase, zzMap, prog);
+      }
     }
     return;
   }
@@ -1024,7 +1154,6 @@ function streamCoeffsToRows(
   coeffs: JpegCoefficients,
   fancy: boolean,
   scaleDenom: 1 | 2 | 4 | 8,
-  dcOnly: boolean,
   onRow: (y: number, rgbaRow: Uint8Array) => void,
 ): void {
   const blockSize = 8 / scaleDenom;
@@ -1057,7 +1186,7 @@ function streamCoeffsToRows(
 
   const scratch = new Float64Array(64);
   const mcuH = coeffs.maxV * blockSize;
-  const coeffStride = dcOnly ? 1 : 64;
+  const coeffStride = coeffStrideForScale(scaleDenom);
   let nextOutY = 0;
 
   for (let my = 0; my < coeffs.mcuRows; my++) {
@@ -1078,10 +1207,10 @@ function streamCoeffsToRows(
               (comp.coeffs[i] ?? 0) * (qv[0] ?? 1) * 0.125 + 128,
             );
           } else if (blockSize === 2) {
-            dequantIdct2(comp.coeffs.subarray(i, i + 64), qv, scratch);
+            dequantIdct2Compact(comp.coeffs, i, qv, scratch);
             blitU8Ring(sc.strip, sc.planeW, sc.ringH, bx, by, scratch, 2);
           } else if (blockSize === 4) {
-            dequantIdct4(comp.coeffs.subarray(i, i + 64), qv, scratch);
+            dequantIdct4Compact(comp.coeffs, i, qv, scratch);
             blitU8Ring(sc.strip, sc.planeW, sc.ringH, bx, by, scratch, 4);
           } else {
             dequantIdct(comp.coeffs.subarray(i, i + 64), qv, scratch);
@@ -1180,7 +1309,7 @@ export function peekJpegHeader(bytes: Uint8Array, maxPixels?: number): JpegHeade
 export function decodeJpegCoefficients(
   bytes: Uint8Array,
   maxPixels?: number,
-  dcOnly = false,
+  scaleDenom: 1 | 2 | 4 | 8 = 1,
 ): JpegCoefficients {
   if (bytes.length < 2) {
     throw jpegError("empty input");
@@ -1230,7 +1359,7 @@ export function decodeJpegCoefficients(
       if (scans > MAX_SCANS) {
         throw jpegError(`more than ${MAX_SCANS} scans`);
       }
-      pos = decodeScan(bytes, pos, frame, dcTables, acTables, restartInterval, dcOnly);
+      pos = decodeScan(bytes, pos, frame, dcTables, acTables, restartInterval, scaleDenom);
       decoded = true;
       continue;
     }
@@ -1432,17 +1561,16 @@ export function decodeJpegToRows(
         return info;
       }
 
-      // Progressive or multi-scan baseline: accumulate all scans into coefficients
-      // (DC-only 1 Int16/block for 1/8 scale), then stream MCU-row IDCT without full planes.
-      const dcOnly = scaleDenom === 8;
-      const coeffs = decodeJpegCoefficients(bytes, options?.maxPixels, dcOnly);
+      // Progressive or multi-scan baseline: accumulate all scans into compact coefficients
+      // (1/4/16/64 Int16 per block by scale), then stream MCU-row IDCT without full planes.
+      const coeffs = decodeJpegCoefficients(bytes, options?.maxPixels, scaleDenom);
       const info: JpegStreamInfo = {
         width: Math.ceil(coeffs.width / scaleDenom),
         height: Math.ceil(coeffs.height / scaleDenom),
         orientation: coeffs.orientation,
       };
       onHeader(info);
-      streamCoeffsToRows(coeffs, fancy, scaleDenom, dcOnly, onRow);
+      streamCoeffsToRows(coeffs, fancy, scaleDenom, onRow);
       return info;
     }
 
