@@ -408,7 +408,7 @@ test('shrinkImage streaming fit "cover" matches upright decode+cover across all 
     assert.ok(maeJpg < 5, `JPEG cover ori=${orientation} mae=${maeJpg.toFixed(2)}`);
 
     // PNG streaming cover + gravity "top"
-    const png = encodePng(src, { effort: "fast", metadata: { exif } });
+    const png = encodePng(src, { metadata: { exif } });
     const shrunkPng = shrinkImage(png, {
       width: 48,
       height: 48,
@@ -492,7 +492,7 @@ test("shrinkImage streams animated GIF and APNG frames without materializing ful
   );
   const ihdrEnd = 8 + 25;
   const raw = exifTiff(6);
-  const pngWithExif = encodePng(mkFrame(0), { effort: "fast", metadata: { exif: raw } });
+  const pngWithExif = encodePng(mkFrame(0), { metadata: { exif: raw } });
   const len =
     ((pngWithExif[ihdrEnd] ?? 0) << 24) |
     ((pngWithExif[ihdrEnd + 1] ?? 0) << 16) |

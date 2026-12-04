@@ -52,3 +52,11 @@ export { transcodeJpeg, type JpegTranscodeOptions } from "./jpeg/transcode.ts";
 export { decodeGif, type GifDecodeResult } from "./gif/decode.ts";
 export { encodeGif, type GifEncodeOptions, type GifFrame } from "./gif/encode.ts";
 export { optimizeGif } from "./gif/optimize.ts";
+export {
+  decodeWebp,
+  encodeWebp,
+  type WebpDecodeOptions,
+  type WebpEncodeOptions,
+} from "./webp/index.ts";
+export { decodeBmp } from "./bmp/decode.ts";
+export { decodeIco, type IcoDecodeResult } from "./ico/decode.ts";

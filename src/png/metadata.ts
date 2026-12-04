@@ -211,11 +211,15 @@ export function stripPngMetadata(
   for (const chunk of chunks) {
     total += chunk.data.length + 12;
     if (PRIVATE_CHUNKS.has(chunk.type)) {
-      removed = true;
       if (chunk.type === "eXIf" && !wroteOrientation && orientationExif !== undefined) {
+        if (!equalBytes(chunk.data, orientationExif)) {
+          removed = true;
+        }
         parts.push(createChunk("eXIf", orientationExif));
         wroteOrientation = true;
+        continue;
       }
+      removed = true;
       continue;
     }
     parts.push(createChunk(chunk.type, chunk.data));

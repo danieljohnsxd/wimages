@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   createPixelBuffer,
+  decodeBmp,
+  decodeIco,
   decodeImage,
   encodeJpeg,
   encodePng,
@@ -14,6 +16,7 @@ import * as gifEntry from "../dist/gif.js";
 import * as jpegEntry from "../dist/jpeg.js";
 import * as pngEntry from "../dist/png.js";
 import * as resizeEntry from "../dist/resize.js";
+import * as webpEntry from "../dist/webp.js";
 
 test("createPixelBuffer allocates packed RGBA", () => {
   const buf = createPixelBuffer(2, 3);
@@ -33,7 +36,7 @@ test("createPixelBuffer rejects non-positive sizes", () => {
 test("encode presets are accepted", () => {
   const buf = createPixelBuffer(2, 2);
   buf.data.fill(255);
-  const png = encodePng(buf, { effort: "fast" });
+  const png = encodePng(buf);
   const jpg = encodeJpeg(buf, { quality: "balanced" });
   assert.ok(png.length > 8);
   assert.ok(jpg.length > 2);
@@ -84,6 +87,21 @@ test("gif subpath exports the GIF codec surface", () => {
   assertExports(gifEntry, ["createPixelBuffer", "decodeGif", "encodeGif", "optimizeGif"], "gif");
 });
 
+test("webp subpath exports the WebP codec surface", () => {
+  assertExports(
+    webpEntry,
+    [
+      "createPixelBuffer",
+      "decodeWebp",
+      "encodeWebp",
+      "readImageMetadata",
+      "withExifOrientation",
+      "exifOrientation",
+    ],
+    "webp",
+  );
+});
+
 test("resize subpath exports fitSize and resize", () => {
   assertExports(resizeEntry, ["createPixelBuffer", "fitSize", "resize"], "resize");
 });
@@ -92,6 +110,8 @@ test("root entry exports product helpers", () => {
   assert.equal(typeof sniffImageFormat, "function");
   assert.equal(typeof probeImage, "function");
   assert.equal(typeof decodeImage, "function");
+  assert.equal(typeof decodeBmp, "function");
+  assert.equal(typeof decodeIco, "function");
   assert.equal(typeof optimizeImage, "function");
   assert.equal(typeof shrinkImage, "function");
 });

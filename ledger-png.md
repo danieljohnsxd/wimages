@@ -7,7 +7,7 @@ Date of this snapshot: 2026-08-27 (supersedes 2026-08-16).
 
 This ledger covers the PNG **codec** (pixels ↔ bytes). The upload shrinker built on it (`shrinkImage`, `optimizeImage`) is in `ledger-image.md`.
 
-- `encodePng(image: PixelBuffer, options?: { effort?, colorType?, maxColors? }): Uint8Array`
+- `encodePng(image: PixelBuffer, options?: { colorType?, maxColors?, metadata? }): Uint8Array`
 - `decodePng(bytes: Uint8Array, options?: { maxPixels?: number; orientation?: "apply" | "ignore" }): PixelBuffer` — `eXIf` orientation is applied by default, same as JPEG.
 
 `PixelBuffer` is `{ width, height, data }` packed 8-bit RGBA, 4 bytes/pixel, row-major.
@@ -155,6 +155,10 @@ Sequential PNGs (`interlace === 0`) now stream directly from IDAT chunk slices (
 - **RFC 2083 & RFC 1951 checks:** `parsePngIhdr` validates allowed color-type / bit-depth combinations; APNG rejects `fcTL` chunks exceeding `acTL.numFrames` immediately; `iCCP` inflate cap tightened to 4 MiB; deflate validates `hlit <= 286`, `hdist <= 30`, and rejects oversubscribed Huffman trees (`kraft > 1 << max`).
 
 On encode, `prepareRowPacker` + `filterRows` pack one row at a time into two reusable row buffers instead of materializing all packed scanlines alongside `filtered`, and `lz77Block` / `deflateRaw` reuse one 256 KB flat typed-array workspace (`head`, `prev`, `lits`, `dists`) with O(1) length/distance LUTs and O(316) frequency-based block-size estimation — cutting `encodePng` fast time ~3.2× and strong time ~2.3× with byte-identical output.
+
+## Effort retired (2026-12)
+
+After the 2026-12 flat typed-array LZ77 + streaming row-packer speedup (2.3–3.2× faster), `effort: "fast" | "strong"` was removed from `encodePng` and `encodeApng` in favor of one tuned sweet spot: **adaptive per-row filters + deflate level 6** (`lazy` matching, `maxChain = 32`). That eliminates dual-pass PNG probing in `shrinkImage`, simplifies the public API (matching APNG and lossless WebP), and cut `shrinkImage 21MP sequential PNG → 2048` from `1.27 s / +39 MB` down to **`~0.97 s / +28 MB`**.
 
 ## Review round (2026-08)
 

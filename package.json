@@ -1,9 +1,10 @@
 {
   "name": "wimages",
   "version": "0.1.0",
-  "description": "Pure TypeScript PNG, APNG, JPEG, and GIF codecs plus lossless optimize / lossy shrink for uploads. ES2022 ESM, no WASM, no native deps: Node, Deno, Bun, Cloudflare Workers, browsers.",
+  "description": "Pure TypeScript PNG, APNG, JPEG, GIF, and WebP codecs (plus BMP/ICO decode) and lossless optimize / lossy shrink for uploads. ES2022 ESM, no WASM, no native deps: Node, Deno, Bun, Cloudflare Workers, browsers.",
   "keywords": [
     "apng",
+    "bmp",
     "codec",
     "compression",
     "decoder",
@@ -11,6 +12,7 @@
     "encoder",
     "esm",
     "gif",
+    "ico",
     "image",
     "jpeg",
     "jpg",
@@ -20,6 +22,7 @@
     "shrink",
     "tanstack-intent",
     "typescript",
+    "webp",
     "zlib"
   ],
   "homepage": "https://github.com/danieljohnsxd/wimages#readme",
@@ -61,6 +64,11 @@
       "types": "./dist/gif.d.ts",
       "import": "./dist/gif.js",
       "default": "./dist/gif.js"
+    },
+    "./webp": {
+      "types": "./dist/webp.d.ts",
+      "import": "./dist/webp.js",
+      "default": "./dist/webp.js"
     },
     "./resize": {
       "types": "./dist/resize.d.ts",

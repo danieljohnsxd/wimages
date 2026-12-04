@@ -443,10 +443,10 @@ test("optimizeImage and shrinkImage forward maxPixels to GIF and PNG", () => {
   assert.throws(() => readImageMetadata(png, { maxPixels: 10 }), /maxPixels/);
 });
 
-test("shrinkImage names WebP/HEIC on the product path", () => {
-  const webp = new Uint8Array(12);
-  webp.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
-  assert.throws(() => shrinkImage(webp), /shrinkImage: WebP is not supported/);
+test("shrinkImage names AVIF/HEIC on the product path", () => {
+  const avif = new Uint8Array(12);
+  avif.set([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66]);
+  assert.throws(() => shrinkImage(avif), /shrinkImage: AVIF is not supported/);
   const mif1 = new Uint8Array(12);
   mif1.set([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x69, 0x66, 0x31]);
   assert.throws(() => shrinkImage(mif1), /shrinkImage: HEIC is not supported/);

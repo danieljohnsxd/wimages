@@ -24,12 +24,15 @@ import { join } from "node:path";
 import {
   decodeJpeg,
   decodePng,
+  decodeWebp,
   encodeGif,
   encodeJpeg,
   encodePng,
+  encodeWebp,
   resize,
   shrinkImage,
 } from "../dist/index.js";
+import { COEFF_UPDATE_PROBS } from "../src/webp/vp8_tables.ts";
 
 type CaseId =
   | "shrink-21mp-jpeg-baseline"
@@ -39,9 +42,11 @@ type CaseId =
   | "shrink-21mp-jpeg-progressive-headshot"
   | "decode-21mp-jpeg-1-8"
   | "shrink-21mp-png"
+  | "shrink-21mp-webp-vp8"
   | "shrink-gif-anim"
   | "decode-12mp-jpeg-baseline"
   | "decode-12mp-png"
+  | "decode-12mp-webp-vp8l"
   | "resize-12mp-to-2048";
 
 type CaseSpec = {
@@ -49,7 +54,16 @@ type CaseSpec = {
   readonly label: string;
   /** Max allowed extra peak RSS (MB) above a clean child holding the input. */
   readonly maxExtraRssMb: number;
-  readonly fixture: "jpg21b" | "jpg21p" | "png21" | "gif40" | "jpg12b" | "png12" | "raw12";
+  readonly fixture:
+    | "jpg21b"
+    | "jpg21p"
+    | "png21"
+    | "webp21vp8"
+    | "gif40"
+    | "jpg12b"
+    | "png12"
+    | "webp12vp8l"
+    | "raw12";
 };
 
 type WorkerReport = {
@@ -111,6 +125,12 @@ const CASES: readonly CaseSpec[] = [
     fixture: "png21",
   },
   {
+    id: "shrink-21mp-webp-vp8",
+    label: "shrinkImage 21MP lossy VP8 WebP → 2048",
+    maxExtraRssMb: 55,
+    fixture: "webp21vp8",
+  },
+  {
     id: "shrink-gif-anim",
     label: "shrinkImage 40×640×480 GIF → 256",
     maxExtraRssMb: 50,
@@ -127,6 +147,12 @@ const CASES: readonly CaseSpec[] = [
     label: "decodePng 12MP sequential",
     maxExtraRssMb: 75,
     fixture: "png12",
+  },
+  {
+    id: "decode-12mp-webp-vp8l",
+    label: "decodeWebp 12MP lossless VP8L",
+    maxExtraRssMb: 75,
+    fixture: "webp12vp8l",
   },
   {
     id: "resize-12mp-to-2048",
@@ -215,6 +241,116 @@ function synthGifAnim(frameCount: number, w: number, h: number): Uint8Array {
   return encodeGif(frames, { loop: 0, maxColors: 64 });
 }
 
+/**
+ * Hermetic RFC 6386 VP8 keyframe generator (normal loop filter + DC_PRED macroblocks) so
+ * 21 MP streaming VP8 memory checks run without any external encoder binary.
+ */
+function synthVp8(w: number, h: number): Uint8Array {
+  const out: number[] = [];
+  let low = 0;
+  let range = 255;
+  let count = -24;
+  const writeBit = (bit: number, prob: number): void => {
+    const split = 1 + (((range - 1) * prob) >> 8);
+    if (bit !== 0) {
+      low += split;
+      range -= split;
+    } else {
+      range = split;
+    }
+    let shift = 0;
+    while (range < 128) {
+      range <<= 1;
+      shift += 1;
+    }
+    count += shift;
+    if (count >= 0) {
+      const offset = shift - count;
+      const shifted = low * (1 << offset);
+      if (shifted >= 0x100000000) {
+        let i = out.length - 1;
+        while (i >= 0 && out[i] === 0xff) {
+          out[i] = 0;
+          i -= 1;
+        }
+        if (i >= 0) {
+          out[i] = (out[i] ?? 0) + 1;
+        }
+      }
+      out.push(Math.floor(shifted / 0x1000000) & 0xff);
+      low = shifted % 0x1000000;
+      shift = count;
+      count -= 8;
+    }
+    low *= 1 << shift;
+  };
+  const writeLit = (val: number, bits: number): void => {
+    for (let i = bits - 1; i >= 0; i -= 1) {
+      writeBit((val >>> i) & 1, 128);
+    }
+  };
+
+  writeBit(0, 128); // colorSpace
+  writeBit(0, 128); // clamping
+  writeBit(0, 128); // segEnabled
+  writeBit(0, 128); // filterType = normal
+  writeLit(20, 6); // filterLevel = 20
+  writeLit(0, 3); // sharpness = 0
+  writeBit(0, 128); // modeRefDeltaEnabled
+  writeLit(0, 2); // log2NbrOfDctPartitions = 0 (1 partition)
+  writeLit(40, 7); // yAcQi
+  for (let i = 0; i < 5; i += 1) {
+    writeBit(0, 128); // no quant deltas
+  }
+  writeBit(0, 128); // refreshEntropyProbs
+  for (let i = 0; i < COEFF_UPDATE_PROBS.length; i += 1) {
+    writeBit(0, COEFF_UPDATE_PROBS[i] ?? 255);
+  }
+  writeBit(1, 128); // mbNoSkipCoeff
+  writeLit(1, 8); // probSkipFalse = 1
+  const mbCols = (w + 15) >> 4;
+  const mbRows = (h + 15) >> 4;
+  for (let my = 0; my < mbRows; my += 1) {
+    for (let mx = 0; mx < mbCols; mx += 1) {
+      writeBit(1, 1); // skip = 1
+      writeBit(1, 145);
+      writeBit(0, 156);
+      writeBit(0, 163); // Y = DC_PRED
+      writeBit(0, 142); // UV = DC_PRED
+    }
+  }
+  for (let i = 0; i < 32; i += 1) {
+    writeBit(0, 128);
+  }
+
+  const part0 = new Uint8Array(out);
+  const part1 = new Uint8Array(4);
+  const payload = new Uint8Array(10 + part0.length + part1.length);
+  const tag = (1 << 4) | (part0.length << 5);
+  payload[0] = tag & 0xff;
+  payload[1] = (tag >>> 8) & 0xff;
+  payload[2] = (tag >>> 16) & 0xff;
+  payload[3] = 0x9d;
+  payload[4] = 0x01;
+  payload[5] = 0x2a;
+  payload[6] = w & 0xff;
+  payload[7] = (w >>> 8) & 0xff;
+  payload[8] = h & 0xff;
+  payload[9] = (h >>> 8) & 0xff;
+  payload.set(part0, 10);
+  payload.set(part1, 10 + part0.length);
+
+  const pad = payload.length & 1;
+  const riff = new Uint8Array(20 + payload.length + pad);
+  riff.set([0x52, 0x49, 0x46, 0x46], 0);
+  const dv = new DataView(riff.buffer);
+  dv.setUint32(4, 12 + payload.length + pad, true);
+  riff.set([0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20], 8);
+  dv.setUint32(16, payload.length, true);
+  riff.set(payload, 20);
+  return riff;
+}
+
 function runWorker(id: string, fixturePath: string): void {
   const input = fixturePath === "" ? new Uint8Array(0) : new Uint8Array(readFileSync(fixturePath));
   let outBytes = 0;
@@ -263,7 +399,7 @@ function runWorker(id: string, fixturePath: string): void {
     const img = decodeJpeg(input, { scale: "1/8" });
     outBytes = img.data.length;
     detail = `${img.width}x${img.height}`;
-  } else if (id === "shrink-21mp-png") {
+  } else if (id === "shrink-21mp-png" || id === "shrink-21mp-webp-vp8") {
     const res = shrinkImage(input, { maxSide: 2048, maxBytes: 1 << 20 });
     outBytes = res.bytes.length;
     detail = `${res.format} ${res.width}x${res.height}`;
@@ -277,6 +413,10 @@ function runWorker(id: string, fixturePath: string): void {
     detail = `${img.width}x${img.height}`;
   } else if (id === "decode-12mp-png") {
     const img = decodePng(input);
+    outBytes = img.data.length;
+    detail = `${img.width}x${img.height}`;
+  } else if (id === "decode-12mp-webp-vp8l") {
+    const img = decodeWebp(input);
     outBytes = img.data.length;
     detail = `${img.width}x${img.height}`;
   } else if (id === "resize-12mp-to-2048" && raw12 !== undefined) {
@@ -379,15 +519,25 @@ function main(): void {
     if (needed.has("png21")) {
       const img21s = synthScreenshot(W21, H21);
       const p = join(dir, "21mp.png");
-      writeFileSync(p, encodePng(img21s, { effort: "fast" }));
+      writeFileSync(p, encodePng(img21s));
       paths["png21"] = p;
+    }
+    if (needed.has("webp21vp8")) {
+      const p = join(dir, "21mp.webp");
+      writeFileSync(p, synthVp8(W21, H21));
+      paths["webp21vp8"] = p;
     }
     if (needed.has("gif40")) {
       const p = join(dir, "anim40.gif");
       writeFileSync(p, synthGifAnim(40, 640, 480));
       paths["gif40"] = p;
     }
-    if (needed.has("jpg12b") || needed.has("png12") || needed.has("raw12")) {
+    if (
+      needed.has("jpg12b") ||
+      needed.has("png12") ||
+      needed.has("webp12vp8l") ||
+      needed.has("raw12")
+    ) {
       const img12 = synth(W12, H12);
       if (needed.has("jpg12b")) {
         const p = join(dir, "12mp-base.jpg");
@@ -396,8 +546,13 @@ function main(): void {
       }
       if (needed.has("png12")) {
         const p = join(dir, "12mp.png");
-        writeFileSync(p, encodePng(img12, { effort: "fast" }));
+        writeFileSync(p, encodePng(img12));
         paths["png12"] = p;
+      }
+      if (needed.has("webp12vp8l")) {
+        const p = join(dir, "12mp.webp");
+        writeFileSync(p, encodeWebp(img12));
+        paths["webp12vp8l"] = p;
       }
       if (needed.has("raw12")) {
         const p = join(dir, "12mp.rgba");

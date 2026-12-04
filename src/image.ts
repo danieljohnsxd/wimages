@@ -1,14 +1,16 @@
 /**
  * Product entry: sniff, decode, lossless-optimize, and shrink to an upload-sized
- * JPEG, PNG, or GIF.
+ * JPEG, PNG, GIF, or lossless WebP.
  *
  * Defaults match an upload path: upright pixels, alpha composited on white,
  * JPEG for photos, PNG for graphics/alpha, animations stay animated, no metadata.
  */
 
+import { decodeBmp, decodeBmpToRows, peekBmpHeader } from "./bmp/decode.ts";
 import { decodeGif, decodeGifFrames, type GifDecodeResult } from "./gif/decode.ts";
 import { encodeGif, type GifEncodeOptions, type GifFrame } from "./gif/encode.ts";
 import { rewriteGif, stripGifMetadata } from "./gif/optimize.ts";
+import { decodeIcoBest, hasIcoSignature, peekIcoBestHeader } from "./ico/decode.ts";
 import {
   decodeJpeg,
   decodeJpegToRows,
@@ -38,7 +40,6 @@ import {
   decodePngFromChunks,
   parsePngIhdr,
   checkPngDecodeBudget,
-  type PngDecodeOptions,
 } from "./png/decode.ts";
 import { encodePng, type PngEncodeOptions } from "./png/encode.ts";
 import {
@@ -67,8 +68,20 @@ import {
   type ResizeOptions,
   type RowResizer,
 } from "./resize.ts";
+import {
+  decodeWebp,
+  decodeWebpContainerToRows,
+  encodeWebp,
+  type WebpEncodeOptions,
+} from "./webp/index.ts";
+import {
+  hasWebpSignature,
+  parseWebpContainer,
+  readWebpMetadata,
+  stripWebpMetadata,
+} from "./webp/riff.ts";
 
-export type ImageFormat = "png" | "jpeg" | "gif";
+export type ImageFormat = "png" | "jpeg" | "gif" | "webp" | "bmp" | "ico";
 
 export type ImageProbe = {
   readonly format: ImageFormat;
@@ -76,15 +89,15 @@ export type ImageProbe = {
   readonly width: number;
   /** Upright display height. */
   readonly height: number;
-  /** True for multi-frame GIF or APNG. */
+  /** True for multi-frame GIF, APNG, or animated WebP. */
   readonly animated: boolean;
   /** EXIF orientation 1–8 (1 when absent). */
   readonly orientation: number;
 };
 
-export type ShrinkFormat = "auto" | "keep" | "jpeg" | "png" | "gif";
+export type ShrinkFormat = "auto" | "keep" | "jpeg" | "png" | "gif" | "webp";
 
-type OutputFormat = "jpeg" | "png" | "gif";
+type OutputFormat = "jpeg" | "png" | "gif" | "webp";
 
 export type OptimizeOptions = DecodeLimits & {
   /** JPEG only: emit progressive. Default false. */
@@ -100,7 +113,7 @@ export type OptimizeOptions = DecodeLimits & {
 
 export type OptimizeResult = {
   readonly bytes: Uint8Array;
-  readonly format: ImageFormat;
+  readonly format: OutputFormat;
   /** True when the output is a multi-frame GIF or APNG. */
   readonly animated: boolean;
   /**
@@ -189,11 +202,9 @@ const MAX_APNG_DELAY_MS = 65535;
 const GIF87A = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] as const;
 const GIF89A = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] as const;
 const IHDR = [0x49, 0x48, 0x44, 0x52] as const;
-const RIFF = [0x52, 0x49, 0x46, 0x46] as const;
-const WEBP = [0x57, 0x45, 0x42, 0x50] as const;
 const FTYP = [0x66, 0x74, 0x79, 0x70] as const;
 
-const SHRINK_FORMATS = new Set<ShrinkFormat>(["auto", "keep", "jpeg", "png", "gif"]);
+const SHRINK_FORMATS = new Set<ShrinkFormat>(["auto", "keep", "jpeg", "png", "gif", "webp"]);
 
 type Animation = {
   readonly format: "gif" | "png";
@@ -224,6 +235,8 @@ type ShrinkContext = {
   readonly metadata: ImageMetadata | undefined;
   readonly orientation: number;
   readonly skipLossless: boolean;
+  /** True for lossy opaque inputs (e.g. opaque VP8 WebP) that should default to JPEG under "auto". */
+  readonly preferJpeg?: boolean;
 };
 
 export function sniffImageFormat(bytes: Uint8Array): ImageFormat | null {
@@ -237,6 +250,15 @@ export function sniffImageFormat(bytes: Uint8Array): ImageFormat | null {
   }
   if (startsWith(bytes, GIF87A) || startsWith(bytes, GIF89A)) {
     return "gif";
+  }
+  if (hasWebpSignature(bytes)) {
+    return "webp";
+  }
+  if (b0 === 0x42 && b1 === 0x4d) {
+    return "bmp";
+  }
+  if (hasIcoSignature(bytes)) {
+    return "ico";
   }
   return null;
 }
@@ -291,6 +313,40 @@ export function probeImage(bytes: Uint8Array, options?: DecodeLimits): ImageProb
     };
   }
 
+  if (format === "webp") {
+    const c = parseWebpContainer(bytes, options?.maxPixels);
+    const swap = c.orientation >= 5 && c.orientation <= 8;
+    return {
+      format: "webp",
+      width: swap ? c.height : c.width,
+      height: swap ? c.width : c.height,
+      animated: c.animated,
+      orientation: c.orientation,
+    };
+  }
+
+  if (format === "bmp") {
+    const h = peekBmpHeader(bytes, options?.maxPixels);
+    return {
+      format: "bmp",
+      width: h.width,
+      height: h.height,
+      animated: false,
+      orientation: 1,
+    };
+  }
+
+  if (format === "ico") {
+    const h = peekIcoBestHeader(bytes, options?.maxPixels);
+    return {
+      format: "ico",
+      width: h.width,
+      height: h.height,
+      animated: false,
+      orientation: 1,
+    };
+  }
+
   if (bytes.length < 13) {
     throw namedError("probeImage", "GIF: truncated header");
   }
@@ -307,10 +363,9 @@ export function probeImage(bytes: Uint8Array, options?: DecodeLimits): ImageProb
 }
 
 /**
- * Decode PNG / JPEG / GIF into packed RGBA. GIF uses the first frame; APNG uses
- * the first frame (`decodePng`). EXIF / eXIf orientation is applied (upright
- * pixels). `animated` is true for multi-frame GIF / APNG so callers know they
- * received frame 1 of a longer sequence.
+ * Decode PNG / JPEG / GIF / BMP / ICO into packed RGBA. GIF and APNG use the
+ * first frame; ICO uses the highest-resolution entry. EXIF / eXIf orientation
+ * is applied (upright pixels). `animated` is true for multi-frame GIF / APNG.
  */
 export function decodeImage(
   bytes: Uint8Array,
@@ -327,6 +382,15 @@ export function decodeImage(
   }
   if (format === "jpeg") {
     return { image: decodeJpeg(bytes, decodeOpts(options)), format, animated: false };
+  }
+  if (format === "webp") {
+    return { image: decodeWebp(bytes, decodeOpts(options)), format, animated: false };
+  }
+  if (format === "bmp") {
+    return { image: decodeBmp(bytes, decodeOpts(options)), format, animated: false };
+  }
+  if (format === "ico") {
+    return { image: decodeIcoBest(bytes, decodeOpts(options)), format, animated: false };
   }
   const gif = decodeGif(bytes, decodeOpts(options));
   const frame = gif.frames[0];
@@ -347,6 +411,12 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
   validateDecodeLimits("optimizeImage", options);
   validateKeepMetadata("optimizeImage", options?.keepMetadata);
   const format = requireFormat(bytes, "optimizeImage");
+  if (format === "bmp" || format === "ico") {
+    throw namedError(
+      "optimizeImage",
+      `${format.toUpperCase()} output is not supported; use shrinkImage to convert to PNG or JPEG`,
+    );
+  }
   const keepMetadata = options?.keepMetadata === true;
   const limits = decodeOpts(options);
 
@@ -360,7 +430,7 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
     const rawMeta = readPngMetadataFromChunks(chunks, keepMetadata);
     const metadata = carriedMetadata(rawMeta, keepMetadata);
     const orientation = exifOrientation(rawMeta.exif);
-    const finish = (candidate: Uint8Array, out: ImageFormat, animated: boolean): OptimizeResult =>
+    const finish = (candidate: Uint8Array, out: OutputFormat, animated: boolean): OptimizeResult =>
       finishOptimize(bytes, candidate, out, animated, keepMetadata, orientation);
     const animated = isAnimatedPngChunks(chunks);
     const ihdr = chunks[0];
@@ -372,7 +442,7 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
       }
     }
     const pngMeta = withOrientationTag(metadata, orientation);
-    const pngIgnore = pngIgnoreOrientation(options);
+    const pngIgnore = ignoreOrientation(options);
     if (animated) {
       const decoded = decodeApngFromChunks(chunks, pngIgnore);
       const encoded = writeApng(decoded.frames, decoded.delays, decoded.loop, pngMeta);
@@ -385,11 +455,25 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
   const rawMeta = readMetadata(bytes, limits, keepMetadata);
   const metadata = carriedMetadata(rawMeta, keepMetadata);
   const orientation = exifOrientation(rawMeta.exif);
-  const finish = (candidate: Uint8Array, out: ImageFormat, animated: boolean): OptimizeResult =>
+  const finish = (candidate: Uint8Array, out: OutputFormat, animated: boolean): OptimizeResult =>
     finishOptimize(bytes, candidate, out, animated, keepMetadata, orientation);
 
   if (format === "jpeg") {
     return finish(transcodeJpeg(bytes, jpegTranscodeOptions(options, metadata)), "jpeg", false);
+  }
+
+  if (format === "webp") {
+    const c = parseWebpContainer(bytes, options?.maxPixels);
+    if (c.animated) {
+      throw namedError("optimizeImage", "animated WebP is not supported");
+    }
+    if (c.vp8 !== undefined && c.vp8l === undefined) {
+      // Lossy VP8 cannot be re-encoded losslessly without inflating to VP8L; strip metadata only.
+      return finish(bytes, "webp", false);
+    }
+    const webpMeta = withOrientationTag(metadata, orientation);
+    const fileOrder = decodeWebp(bytes, ignoreOrientation(options));
+    return finish(encodeWebp(fileOrder, webpEncodeOptions(webpMeta)), "webp", false);
   }
 
   const out = finish(rewriteGif(bytes, limits), "gif", false);
@@ -535,7 +619,10 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
 
   const formatOpt = options?.format ?? "auto";
   if (!SHRINK_FORMATS.has(formatOpt)) {
-    throw namedRangeError("shrinkImage", 'format must be "auto", "keep", "jpeg", "png", or "gif"');
+    throw namedRangeError(
+      "shrinkImage",
+      'format must be "auto", "keep", "jpeg", "png", "gif", or "webp"',
+    );
   }
   const quality = requireJpegQuality("shrinkImage", options?.quality);
   const keepMetadata = options?.keepMetadata === true;
@@ -569,7 +656,7 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
           return shrinkApngStreaming(chunks, header.width, header.height, plan, ctx);
         }
       }
-      const fileOrder = decodeApngFromChunks(chunks, pngIgnoreOrientation(options));
+      const fileOrder = decodeApngFromChunks(chunks, ignoreOrientation(options));
       const still = displayFrame(fileOrder.frames[0], orientation, "APNG has no frames");
       return shrinkDecoded(
         bytes,
@@ -586,7 +673,7 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
       }
     }
     const png16 = header?.bitDepth === 16;
-    const fileOrder = decodePngFromChunks(chunks, pngIgnoreOrientation(options));
+    const fileOrder = decodePngFromChunks(chunks, ignoreOrientation(options));
     const still = applyOrientation(fileOrder, orientation);
     return shrinkDecoded(bytes, inputFormat, still, undefined, {
       ...ctx,
@@ -608,6 +695,62 @@ export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkR
     orientation,
     skipLossless: false,
   };
+
+  if (inputFormat === "bmp") {
+    if (formatOpt === "keep") {
+      throw namedError(
+        "shrinkImage",
+        'cannot keep BMP format; use format "auto", "png", "jpeg", "gif", or "webp"',
+      );
+    }
+    const header = peekBmpHeader(bytes, options?.maxPixels);
+    const plan = planFileSpaceResize(header.width, header.height, 1, resizeSpec);
+    return shrinkRowStream(
+      (onHeader, onRow) => {
+        decodeBmpToRows(bytes, decodeOpts(options), onHeader, onRow);
+      },
+      "BMP",
+      undefined,
+      plan,
+      ctx,
+    );
+  }
+
+  if (inputFormat === "ico") {
+    if (formatOpt === "keep") {
+      throw namedError(
+        "shrinkImage",
+        'cannot keep ICO format; use format "auto", "png", "jpeg", "gif", or "webp"',
+      );
+    }
+    const still = decodeIcoBest(bytes, decodeOpts(options));
+    return shrinkDecoded(bytes, inputFormat, still, undefined, { ...ctx, skipLossless: true });
+  }
+
+  if (inputFormat === "webp") {
+    const c = parseWebpContainer(bytes, options?.maxPixels);
+    if (c.animated) {
+      throw namedError("shrinkImage", "animated WebP is not supported");
+    }
+    const webpCtx: ShrinkContext = {
+      ...ctx,
+      preferJpeg: c.vp8 !== undefined && c.alph === undefined,
+    };
+    const plan = planFileSpaceResize(c.width, c.height, orientation, resizeSpec);
+    if (plan.needsTransform) {
+      return shrinkRowStream(
+        (onHeader, onRow) => {
+          decodeWebpContainerToRows(c, options?.maxPixels, onHeader, onRow);
+        },
+        "WebP",
+        "webp",
+        plan,
+        webpCtx,
+      );
+    }
+    const still = decodeWebp(bytes, decodeOpts(options));
+    return shrinkDecoded(bytes, inputFormat, still, undefined, webpCtx);
+  }
 
   if (inputFormat === "gif") {
     if (bytes.length >= 10 && gifHasMultipleImages(bytes)) {
@@ -642,15 +785,17 @@ function shrinkApngStreaming(
 ): ShrinkResult {
   const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
   const outFormat: OutputFormat =
-    ctx.formatOpt === "jpeg" || ctx.formatOpt === "gif" ? ctx.formatOpt : "png";
+    ctx.formatOpt === "jpeg" || ctx.formatOpt === "gif" || ctx.formatOpt === "webp"
+      ? ctx.formatOpt
+      : "png";
   const fileResizeOpts: ResizeOptions = {
     width: plan.fileDstW,
     height: plan.fileDstH,
     crop: plan.fileCrop,
   };
 
-  if (outFormat === "jpeg") {
-    // Forced to JPEG: stream only frame 0 straight through the row resizer.
+  if (outFormat === "jpeg" || outFormat === "webp") {
+    // Forced to a still-only container: stream only frame 0 straight through the row resizer.
     return shrinkPngStreaming(chunks, plan, ctx);
   }
 
@@ -705,7 +850,9 @@ function shrinkGifStreaming(
 ): ShrinkResult {
   const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
   const outFormat: OutputFormat =
-    ctx.formatOpt === "jpeg" || ctx.formatOpt === "png" ? ctx.formatOpt : "gif";
+    ctx.formatOpt === "jpeg" || ctx.formatOpt === "png" || ctx.formatOpt === "webp"
+      ? ctx.formatOpt
+      : "gif";
   const resizeOpts: ResizeOptions = {
     width: plan.dstW,
     height: plan.dstH,
@@ -715,14 +862,14 @@ function shrinkGifStreaming(
   const frames: PixelBuffer[] = [];
   const delays: number[] = [];
   const info = decodeGifFrames(bytes, limits, (canvasFrame, delay) => {
-    if (outFormat === "jpeg" && frames.length >= 1) {
+    if ((outFormat === "jpeg" || outFormat === "webp") && frames.length >= 1) {
       return;
     }
     frames.push(resize(canvasFrame, resizeOpts));
     delays.push(delay);
   });
 
-  if (outFormat === "jpeg" || frames.length <= 1) {
+  if (outFormat === "jpeg" || outFormat === "webp" || frames.length <= 1) {
     const first = frames[0];
     if (first === undefined) {
       throw namedError("shrinkImage", "GIF has no frames");
@@ -758,6 +905,37 @@ function shrinkPngStreaming(
   ctx: ShrinkContext,
 ): ShrinkResult {
   const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
+  return shrinkRowStream(
+    (onHeader, onRow) => {
+      decodePngChunksToRows(chunks, limits, onHeader, onRow);
+    },
+    "PNG",
+    "png",
+    plan,
+    ctx,
+  );
+}
+
+/**
+ * Shared streaming shrink pipeline for row-streamable still formats (PNG and
+ * BMP): decodes one row at a time straight into `createRowResizer` while
+ * tracking `prefersPng` (alpha, ≤ 256 colors, left-neighbor flatness) in O(1)
+ * memory, with zero full-resolution RGBA buffer.
+ */
+function shrinkRowStream(
+  decodeRows: (
+    onHeader: (info: {
+      readonly width: number;
+      readonly height: number;
+      readonly opaque: boolean;
+    }) => void,
+    onRow: (y: number, rgbaRow: Uint8Array) => void,
+  ) => void,
+  label: string,
+  keepFormat: OutputFormat | undefined,
+  plan: ReturnType<typeof planFileSpaceResize>,
+  ctx: ShrinkContext,
+): ShrinkResult {
   const state: {
     resizer: RowResizer | undefined;
     width: number;
@@ -777,11 +955,9 @@ function shrinkPngStreaming(
     equal: 0,
     compared: 0,
   };
-  const seen = ctx.formatOpt === "auto" ? new Set<number>() : undefined;
+  const seen = ctx.formatOpt === "auto" && ctx.preferJpeg !== true ? new Set<number>() : undefined;
 
-  decodePngChunksToRows(
-    chunks,
-    limits,
+  decodeRows(
     (info) => {
       state.width = info.width;
       state.resizer = createRowResizer(
@@ -839,14 +1015,21 @@ function shrinkPngStreaming(
   );
 
   if (state.resizer === undefined) {
-    throw namedError("shrinkImage", "PNG has no image data");
+    throw namedError("shrinkImage", `${label} has no image data`);
   }
   const fitted = applyOrientation(state.resizer.finish(), ctx.orientation);
   let outFormat: OutputFormat;
-  if (ctx.formatOpt === "jpeg" || ctx.formatOpt === "png" || ctx.formatOpt === "gif") {
+  if (
+    ctx.formatOpt === "jpeg" ||
+    ctx.formatOpt === "png" ||
+    ctx.formatOpt === "gif" ||
+    ctx.formatOpt === "webp"
+  ) {
     outFormat = ctx.formatOpt;
-  } else if (ctx.formatOpt === "keep") {
-    outFormat = "png";
+  } else if (ctx.formatOpt === "keep" && keepFormat !== undefined) {
+    outFormat = keepFormat;
+  } else if (ctx.preferJpeg === true) {
+    outFormat = "jpeg";
   } else {
     const stayPng =
       state.hasAlpha ||
@@ -894,7 +1077,9 @@ function shrinkJpeg(bytes: Uint8Array, ctx: ShrinkContext): ShrinkResult {
   const limits = ctx.maxPixels === undefined ? undefined : { maxPixels: ctx.maxPixels };
   const header = peekJpegHeader(bytes, ctx.maxPixels);
   const outFormat: OutputFormat =
-    ctx.formatOpt === "png" || ctx.formatOpt === "gif" ? ctx.formatOpt : "jpeg";
+    ctx.formatOpt === "png" || ctx.formatOpt === "gif" || ctx.formatOpt === "webp"
+      ? ctx.formatOpt
+      : "jpeg";
   const plan = planFileSpaceResize(header.width, header.height, ctx.orientation, ctx.resizeSpec);
 
   if (!ctx.skipLossless && !plan.needsTransform && outFormat === "jpeg") {
@@ -991,6 +1176,9 @@ function readMetadata(
   if (b0 === 0xff && b1 === 0xd8) {
     return readJpegMetadata(bytes, options?.maxPixels);
   }
+  if (hasWebpSignature(bytes)) {
+    return readWebpMetadata(bytes, options?.maxPixels);
+  }
   return {};
 }
 
@@ -1002,7 +1190,7 @@ function shrinkDecoded(
   ctx: ShrinkContext,
 ): ShrinkResult {
   const animated = animation !== undefined && animation.frames.length > 1;
-  const outFormat = chooseOutputFormat(still, inputFormat, ctx.formatOpt, animated);
+  const outFormat = chooseOutputFormat(still, inputFormat, ctx.formatOpt, animated, ctx.preferJpeg);
   const plan = planDisplayResize(still.width, still.height, ctx.resizeSpec);
   const sameContainer = outFormat === inputFormat;
   const keepAnimation = animated && (outFormat === "gif" || outFormat === "png");
@@ -1053,17 +1241,29 @@ function chooseOutputFormat(
   inputFormat: ImageFormat,
   format: ShrinkFormat,
   animated: boolean,
+  preferJpeg?: boolean,
 ): OutputFormat {
-  if (format === "jpeg" || format === "png" || format === "gif") {
+  if (format === "jpeg" || format === "png" || format === "gif" || format === "webp") {
     return format;
   }
   if (format === "keep") {
+    if (
+      inputFormat === "jpeg" ||
+      inputFormat === "png" ||
+      inputFormat === "gif" ||
+      inputFormat === "webp"
+    ) {
+      return inputFormat;
+    }
+    throw namedError(
+      "shrinkImage",
+      `cannot keep ${inputFormat.toUpperCase()} format; use format "auto", "png", "jpeg", "gif", or "webp"`,
+    );
+  }
+  if (animated && (inputFormat === "gif" || inputFormat === "png")) {
     return inputFormat;
   }
-  if (animated) {
-    return inputFormat;
-  }
-  if (inputFormat === "jpeg") {
+  if (inputFormat === "jpeg" || preferJpeg === true) {
     return "jpeg";
   }
   if (prefersPng(image)) {
@@ -1145,7 +1345,20 @@ function rewriteStill(
   if (format === "gif") {
     return encodeGif(image);
   }
-  const fileOrder = decodePng(bytes, pngIgnoreOrientation(limits));
+  if (format === "webp") {
+    const c = parseWebpContainer(bytes, maxPixels);
+    if (c.vp8 !== undefined && c.vp8l === undefined) {
+      // Lossy VP8: preserve bitstream intact; strip private metadata unless carried.
+      const stripped =
+        metadata?.exif !== undefined || metadata?.xmp !== undefined
+          ? bytes
+          : stripWebpMetadata(bytes, orientationExif(orientation));
+      return stripped === bytes ? bytes.slice() : stripped;
+    }
+    const fileOrder = decodeWebp(bytes, ignoreOrientation(limits));
+    return encodeWebp(fileOrder, webpEncodeOptions(withOrientationTag(metadata, orientation)));
+  }
+  const fileOrder = decodePng(bytes, ignoreOrientation(limits));
   return encodePng(fileOrder, pngEncodeOptions(withOrientationTag(metadata, orientation)));
 }
 
@@ -1180,10 +1393,9 @@ function encodeStillToBudget(
   metadata: ImageMetadata | undefined,
 ): { bytes: Uint8Array; width: number; height: number } {
   let current = image;
-  const png: PngLadderState = { full: PNG_STRONG_BEST_RATIO, palette: PNG_STRONG_BEST_RATIO };
 
   for (;;) {
-    const encoded = encodeStillAtSize(current, format, quality, maxBytes, metadata, png);
+    const encoded = encodeStillAtSize(current, format, quality, maxBytes, metadata);
     if (encoded.length <= maxBytes) {
       return { bytes: encoded, width: current.width, height: current.height };
     }
@@ -1191,7 +1403,7 @@ function encodeStillToBudget(
     if (next === undefined) {
       throw cannotFit(current, maxBytes);
     }
-    if (format === "png") {
+    if (format === "png" || format === "webp") {
       next = skipHopelessSides(current, next, encoded.length, maxBytes);
     }
     current = resize(current, { maxSide: next });
@@ -1204,7 +1416,6 @@ function encodeStillAtSize(
   quality: JpegEncodeOptions["quality"],
   maxBytes: number,
   metadata: ImageMetadata | undefined,
-  png: PngLadderState,
 ): Uint8Array {
   if (format === "jpeg") {
     const attempts = jpegQualityAttempts(quality);
@@ -1221,14 +1432,17 @@ function encodeStillAtSize(
     }
     return last ?? encodeJpeg(image, jpegEncodeOptions("balanced", metadata));
   }
-  if (format === "png") {
-    const full = encodePngToBudget(image, maxBytes, metadata, png, "full");
+  if (format === "png" || format === "webp") {
+    const encode =
+      format === "png"
+        ? (img: PixelBuffer) => encodePng(img, pngEncodeOptions(metadata))
+        : (img: PixelBuffer) => encodeWebp(img, webpEncodeOptions(metadata));
+    const full = encode(image);
     if (full.length <= maxBytes) {
       return full;
     }
     const quantized = quantizeToPalette(image.data, image.width, image.height, 256);
-    const indexed = { width: image.width, height: image.height, data: quantized.data };
-    return encodePngToBudget(indexed, maxBytes, metadata, png, "palette");
+    return encode({ width: image.width, height: image.height, data: quantized.data });
   }
   let last: Uint8Array | undefined;
   for (let i = 0; i < GIF_COLOR_LADDER.length; i++) {
@@ -1242,38 +1456,6 @@ function encodeStillAtSize(
     }
   }
   return last ?? encodeGif(image, { maxColors: 64, dither: "floyd-steinberg" });
-}
-
-/**
- * `"strong"` / `"fast"` byte ratio assumed before it is measured: the best case
- * (strong is 15–60% smaller, `ledger-png.md`). Once one strong encode has run
- * at some size, the measured ratio for this image replaces it.
- */
-const PNG_STRONG_BEST_RATIO = 0.4;
-
-type PngLadderState = { full: number; palette: number };
-
-/**
- * PNG at one size: a `"fast"` probe first, then `"strong"` only when the probe
- * says strong can fit (probe × strong/fast ratio ≤ maxBytes). A strong encode
- * is ~5× a fast one, and the ladder may visit a dozen sizes; probing keeps
- * strong to the one or two sizes where it decides the outcome. Returns the
- * smaller encode (over budget when nothing fits).
- */
-function encodePngToBudget(
-  image: PixelBuffer,
-  maxBytes: number,
-  metadata: ImageMetadata | undefined,
-  state: PngLadderState,
-  kind: "full" | "palette",
-): Uint8Array {
-  const fast = encodePng(image, { ...pngEncodeOptions(metadata), effort: "fast" });
-  if (fast.length * state[kind] > maxBytes) {
-    return fast;
-  }
-  const strong = encodePng(image, pngEncodeOptions(metadata));
-  state[kind] = Math.min(1, strong.length / fast.length);
-  return strong.length <= fast.length ? strong : fast;
 }
 
 function encodeAnimationToBudget(
@@ -1410,10 +1592,7 @@ function writeApng(
     }
     list.push({ image, delay: clampDelay(delays[i] ?? 0, MAX_APNG_DELAY_MS) });
   }
-  const encoded =
-    loop === undefined
-      ? encodeApng(list, { effort: "strong" })
-      : encodeApng(list, { effort: "strong", loop });
+  const encoded = loop === undefined ? encodeApng(list) : encodeApng(list, { loop });
   return withPngMetadata(encoded, metadata);
 }
 
@@ -1676,17 +1855,17 @@ function jpegEncodeOptions(
 function pngEncodeOptions(
   metadata: ImageMetadata | undefined,
   maxColors?: number,
-): PngEncodeOptions {
+): PngEncodeOptions | undefined {
   if (maxColors !== undefined && metadata !== undefined) {
-    return { effort: "strong", maxColors, metadata };
+    return { maxColors, metadata };
   }
   if (maxColors !== undefined) {
-    return { effort: "strong", maxColors };
+    return { maxColors };
   }
   if (metadata !== undefined) {
-    return { effort: "strong", metadata };
+    return { metadata };
   }
-  return { effort: "strong" };
+  return undefined;
 }
 
 function gifEncodeOptions(
@@ -1711,7 +1890,7 @@ function gifEncodeOptions(
 function finishOptimize(
   original: Uint8Array,
   candidate: Uint8Array,
-  format: ImageFormat,
+  format: OutputFormat,
   animated: boolean,
   keepMetadata: boolean,
   orientation: number,
@@ -1737,12 +1916,19 @@ function finishOptimize(
   return { bytes: stripped, format, animated, changed: stripped !== original };
 }
 
-function stripMetadata(bytes: Uint8Array, format: ImageFormat, orientation: number): Uint8Array {
+function webpEncodeOptions(metadata: ImageMetadata | undefined): WebpEncodeOptions | undefined {
+  return metadata === undefined ? undefined : { metadata };
+}
+
+function stripMetadata(bytes: Uint8Array, format: OutputFormat, orientation: number): Uint8Array {
   if (format === "jpeg") {
     return stripJpegMetadata(bytes, orientation);
   }
   if (format === "png") {
     return stripPngMetadata(bytes, orientationExif(orientation));
+  }
+  if (format === "webp") {
+    return stripWebpMetadata(bytes, orientationExif(orientation));
   }
   return stripGifMetadata(bytes);
 }
@@ -1860,9 +2046,6 @@ function requireFormat(bytes: Uint8Array, fn: string): ImageFormat {
 }
 
 function unsupportedFormatMessage(bytes: Uint8Array): string {
-  if (startsWith(bytes, RIFF) && bytes.length >= 12 && startsWithAt(bytes, 8, WEBP)) {
-    return "WebP is not supported";
-  }
   if (bytes.length >= 12 && startsWithAt(bytes, 4, FTYP)) {
     const brand = latin1(bytes, 8, 4);
     if (brand === "heic" || brand === "heix" || brand === "hevc" || brand === "mif1") {
@@ -1874,9 +2057,6 @@ function unsupportedFormatMessage(bytes: Uint8Array): string {
   }
   const b0 = bytes[0];
   const b1 = bytes[1];
-  if (b0 === 0x42 && b1 === 0x4d) {
-    return "BMP is not supported";
-  }
   const b2 = bytes[2];
   const b3 = bytes[3];
   if (
@@ -1895,7 +2075,9 @@ function decodeOpts(options: DecodeLimits | undefined): DecodeLimits | undefined
   return { maxPixels: options.maxPixels };
 }
 
-function pngIgnoreOrientation(options: DecodeLimits | undefined): PngDecodeOptions {
+function ignoreOrientation(
+  options: DecodeLimits | undefined,
+): DecodeLimits & { readonly orientation: "ignore" } {
   if (options?.maxPixels !== undefined) {
     return { maxPixels: options.maxPixels, orientation: "ignore" };
   }

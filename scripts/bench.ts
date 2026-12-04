@@ -20,9 +20,11 @@ import {
   decodeGif,
   decodeJpeg,
   decodePng,
+  decodeWebp,
   encodeGif,
   encodeJpeg,
   encodePng,
+  encodeWebp,
   optimizeImage,
   resize,
   shrinkImage,
@@ -254,15 +256,15 @@ if (jpgP !== undefined) {
   measure("decodeJpeg progressive", () => decodeJpeg(jpgP));
 }
 
-const pngFast = measure(
-  "encodePng fast",
-  () => encodePng(img, { effort: "fast" }),
-  shouldRun("decodePng"),
-);
-if (pngFast !== undefined) {
-  measure("decodePng", () => decodePng(pngFast));
+const png = measure("encodePng", () => encodePng(img), shouldRun("decodePng"));
+if (png !== undefined) {
+  measure("decodePng", () => decodePng(png));
 }
-measure("encodePng strong", () => encodePng(img, { effort: "strong" }));
+
+const webp = measure("encodeWebp", () => encodeWebp(img), shouldRun("decodeWebp"));
+if (webp !== undefined) {
+  measure("decodeWebp", () => decodeWebp(webp));
+}
 
 if (width * height <= 4_000_000) {
   const gif = measure("encodeGif", () => encodeGif(img), shouldRun("decodeGif"));

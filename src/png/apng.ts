@@ -24,7 +24,7 @@ import {
   type PngDecodeOptions,
   type PngIhdrInfo,
 } from "./decode.ts";
-import { buildIhdr, COLOR_TYPE_CODE, encodePngPayload, resolvePngEffort } from "./encode.ts";
+import { buildIhdr, COLOR_TYPE_CODE, encodePngPayload } from "./encode.ts";
 import { pngError, pngRangeError } from "./error.ts";
 
 export type ApngFrame = {
@@ -51,7 +51,6 @@ export type ApngEncodeOptions = {
    * Any other integer n: play n times.
    */
   readonly loop?: number;
-  readonly effort?: "fast" | "strong";
 };
 
 const DISPOSE_NONE = 0;
@@ -300,7 +299,6 @@ function resolveLoop(loop: number | undefined): number {
 
 /** APNG encode: full-canvas RGBA frames in, APNG bytes out. */
 export function encodeApng(frames: readonly ApngFrame[], options?: ApngEncodeOptions): Uint8Array {
-  const effort = resolvePngEffort(options?.effort);
   const loop = resolveLoop(options?.loop);
   if (frames.length === 0) {
     throw pngRangeError("needs at least one frame");
@@ -340,7 +338,7 @@ export function encodeApng(frames: readonly ApngFrame[], options?: ApngEncodeOpt
     if (frame === undefined) {
       continue;
     }
-    const payload = encodePngPayload(frame.pixels, frame.width, frame.height, analysis, effort);
+    const payload = encodePngPayload(frame.pixels, frame.width, frame.height, analysis);
     if (i === 0) {
       plte = payload.plte;
       trns = payload.trns;

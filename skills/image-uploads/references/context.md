@@ -40,18 +40,17 @@ APNG also degrades gracefully: a non-APNG viewer shows the first frame instead o
 
 GIF has one transparent index, not 8-bit alpha: pixels with alpha < 128 become fully transparent, the rest opaque. That is why alpha animations should go to APNG.
 
-### Why no WebP / AVIF / HEIC output
+### Why asymmetric WebP, and no AVIF / HEIC output
 
-No shipped pure-JS encoder (WebP is a stated goal, not shipped, and not advertised). JPEG, PNG and GIF open everywhere an upload ends up. HEIC: browsers hand over JPEG at a file input that accepts `image/jpeg`; server-side HEIC is out of scope because HEVC decode is not a pure-JS project. Unsupported inputs throw an error that names the format.
+Still `.webp` uploads (lossy `VP8 ` + `ALPH` and lossless `VP8L`) decode cleanly in pure JS (`wimages/webp`, ~18 KB gzipped), and lossless `VP8L` encoding reuses the deflate Huffman/bitstream primitives with one tuned encoder (no effort flag). Lossy VP8 encoding is intentionally omitted: a pure-JS rate-distortion VP8 encoder would dwarf the package while JPEG already serves photographic uploads everywhere. Under `format: "auto"`, opaque lossy WebP inputs go to JPEG (never inflated to lossless) and transparent/graphic inputs go to PNG; callers opt into lossless `VP8L` output with `format: "webp"`. AVIF and HEIC remain out of scope (browsers hand over JPEG at a file input that accepts `image/jpeg`, and HEVC/AV1 are not pure-JS projects). Unsupported inputs throw an error that names the format.
 
 ## Defaults and presets, not levels
 
-| Option         | Default                                          | Why                                                                                      |
-| -------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| `maxSide`      | 2048                                             | A sane display ceiling for uploads (the reference consumer's value)                      |
-| `maxBytes`     | 1 MiB                                            | A hard ceiling, not a target                                                             |
-| JPEG `quality` | `"balanced"`                                     | q80 4:2:0; `"small"` = q65 4:2:0, `"high"` = q90 4:4:4; q80 is the cross-tool convention |
-| PNG `effort`   | `"fast"` in `encodePng`, `"strong"` in the verbs | 5× time for 20–60% fewer bytes is a real boundary                                        |
+| Option         | Default      | Why                                                                                      |
+| -------------- | ------------ | ---------------------------------------------------------------------------------------- |
+| `maxSide`      | 2048         | A sane display ceiling for uploads (the reference consumer's value)                      |
+| `maxBytes`     | 1 MiB        | A hard ceiling, not a target                                                             |
+| JPEG `quality` | `"balanced"` | q80 4:2:0; `"small"` = q65 4:2:0, `"high"` = q90 4:4:4; q80 is the cross-tool convention |
 
 Numeric scales (zlib 0–9, zstd −8…22) belong to the implementation; a pure-JS codec has a couple of boundaries worth naming. JPEG quality keeps the IJG number because "q80" is an interop convention users already speak. The JPEG size ladder is 80 → 72 → 65 → 58 → 50 → 42 → 35, walked at each ×0.8 downscale to a 256 px floor: below q35 shrinking pixels beats shredding them. Optimized Huffman tables are always on; progressive JPEG is opt-in (decoder memory cost, baseline is the default expectation).
 

@@ -17,10 +17,11 @@ Everything under them is exported for people who need the parts. A flag (`lossle
 
 ## `optimizeImage` (lossless)
 
-- PNG: decode → `encodePng({ effort: "strong" })`. Smallest exact color type, adaptive filters, level-9 deflate. 16-bit PNGs keep their bytes (re-encoding to 8-bit would not be lossless); only metadata chunks can go.
+- PNG: decode → `encodePng()`. Smallest exact color type, adaptive filters, level-6 deflate. 16-bit PNGs keep their bytes (re-encoding to 8-bit would not be lossless); only metadata chunks can go.
+- WebP: lossless `VP8L` decodes → `encodeWebp()`; lossy `VP8 ` keeps its bitstream intact (re-encoding to `VP8L` would inflate it) and only strips private metadata (`EXIF`/`XMP `, preserving `ICCP` and a one-tag orientation `EXIF`). See `ledger-webp.md`.
 - JPEG: `transcodeJpeg` — re-entropy-codes the existing quantized coefficients with optimal Huffman tables (and optionally progressive). No decode to pixels, no generation loss. This is `jpegtran -optimize`. Restart intervals are dropped.
 - GIF: `optimizeGif` — gifsicle-style frame re-planning (see `ledger-gif.md`). Re-LZW alone gains nothing; the frame planner is where the bytes are.
-- APNG: `decodeApng` → `encodeApng({ effort: "strong" })`, same planner.
+- APNG: `decodeApng` → `encodeApng()`, same planner.
 - If the result is not smaller, the caller’s bytes come back — but with `keepMetadata: false` never with their EXIF / XMP / text: those segments are cut out in place (JPEG APP1/APP3–15/COM/non-ICC APP2 and data after EOI; PNG `eXIf`/`tEXt`/`zTXt`/`iTXt`/`tIME`; GIF comment and non-NETSCAPE/ICC application extensions), entropy data copied as-is, and `changed: true`. `changed: false` now means the input had nothing to strip. (2026-10 review: the old “metadata and all” fallback returned a progressive JPEG’s GPS EXIF whenever the baseline transcode was larger — i.e. for most already-optimized phone photos.)
 
 Why the JPEG path is coefficient-level: a decode→encode round trip at any quality quantizes twice, and a q80 re-encode of a q92 source visibly degrades. Most “optimize my JPEG” tools that people trust (jpegtran, ImageOptim, mozjpeg’s `-copy none`) are coefficient-level for that reason.
@@ -45,7 +46,7 @@ If the decoded image already satisfies `maxSide` and the output format equals th
 Deterministic ladder, bounded work, no binary search on a noisy function:
 
 1. Decode (orientation applied), pick format, resize to `maxSide` (Lanczos3).
-2. JPEG: encode at the starting quality; while over, step down the ladder **80 → 72 → 65 → 58 → 50 → 42 → 35**. PNG: full color, then quantized to 256 colors; each is probed with a `"fast"` encode and gets the `"strong"` encode only when the probe × the strong/fast ratio (assumed 0.4, then measured on this image) can fit. The whole ladder is walked again at each ×0.8 downscale until the 256 px floor — there is no separate encode-count cap (an earlier `SHRINK_MAX_ENCODES = 10` silently aborted after one downscale; a reviewer caught it). For PNG, sizes whose bytes-∝-pixels estimate from the last attempt is still over budget are skipped (downscaled images only get denser, so the estimate never skips a size that would fit).
+2. JPEG: encode at the starting quality; while over, step down the ladder **80 → 72 → 65 → 58 → 50 → 42 → 35**. PNG and lossless WebP: full color, then quantized to 256 colors (one tuned encode per step — no separate `fast`/`strong` probe loop). The whole ladder is walked again at each ×0.8 downscale until the 256 px floor — there is no separate encode-count cap (an earlier `SHRINK_MAX_ENCODES = 10` silently aborted after one downscale; a reviewer caught it). For PNG/WebP, sizes whose bytes-∝-pixels estimate from the last attempt is still over budget are skipped (downscaled images only get denser, so the estimate never skips a size that would fit).
 3. Still over: downscale the long side ×0.8 and restart the ladder. Stop with an `Error` once the long side would go below 256 px.
 
 Quality below 35 is not worth serving; shrinking pixels beats shredding them.
@@ -62,17 +63,17 @@ Not a thumbnail generator (call `resize` + `encodeJpeg`), not a HEIC converter (
 
 ## Levers that survived
 
-| Lever                  | Kept? | Why                                                                        |
-| ---------------------- | ----- | -------------------------------------------------------------------------- |
-| PNG `effort`           | yes   | 5× time for 20–60% fewer bytes is a real boundary (zstd’s fast/strong)     |
-| PNG `maxColors`        | yes   | the lossy opt-in for a lossless codec; a count, not a scale                |
-| JPEG `quality` presets | yes   | a loss dial, not an effort dial; three named points + the interop q-number |
-| JPEG effort            | no    | nothing to trade — optimal Huffman is always on                            |
-| GIF `dither`           | yes   | on/off, and visible                                                        |
+| Lever                  | Kept? | Why                                                                                                                                                                                                                                     |
+| ---------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PNG & WebP `effort`    | no    | removed (2026-12): after flat-workspace LZ77 speedups, one sweet spot (adaptive + L6 for PNG, 16×16 predictor + lazy LZ77 for VP8L) gets nearly all the compression without a 5× speed cliff, deleting the `fast`/`strong` probe ladder |
+| PNG `maxColors`        | yes   | the lossy opt-in for a lossless codec; a count, not a scale                                                                                                                                                                             |
+| JPEG `quality` presets | yes   | a loss dial, not an effort dial; three named points + the interop q-number                                                                                                                                                              |
+| JPEG effort            | no    | nothing to trade — optimal Huffman is always on                                                                                                                                                                                         |
+| GIF `dither`           | yes   | on/off, and visible                                                                                                                                                                                                                     |
 
 ## `decodeImage` & `probeImage`
 
-Sniffs the container (PNG signature, `FF D8`, `GIF87a`/`GIF89a`) and dispatches. `sniffImageFormat` is exported for content-type validation without decoding. `probeImage(bytes, { maxPixels? })` inspects headers with zero pixel decoding and returns upright `{ format, width, height, animated, orientation }` (skipping PNG `IDAT`/`fdAT` payloads while still reading `acTL` and pre- or post-`IDAT` `eXIf`, and early-exiting GIF after 2 image descriptors) — useful for upload gates and picking `decodeJpeg(..., { scale })` before touching pixels. GIF → first frame in `decodeImage`. Unknown bytes throw.
+Sniffs the container (PNG signature, `FF D8`, `GIF87a`/`GIF89a`, `RIFF....WEBP`, `BM` for BMP, strict `00 00 01 00` directory check for ICO) and dispatches. `sniffImageFormat` is exported for content-type validation without decoding. `probeImage(bytes, { maxPixels? })` inspects headers with zero pixel decoding and returns upright `{ format, width, height, animated, orientation }` (skipping PNG `IDAT`/`fdAT` payloads while still reading `acTL` and pre- or post-`IDAT` `eXIf`, early-exiting GIF after 2 image descriptors, parsing RIFF `VP8X`/`VP8 `/`VP8L`/`EXIF`, and inspecting BMP DIB or best ICO entry headers) — useful for upload gates and picking `decodeJpeg(..., { scale })` before touching pixels. GIF → first frame and ICO → largest entry in `decodeImage`; animated WebP throws on decode. BMP/ICO are decode-only inputs (`shrinkImage` streams BMP rows through the shared `shrinkRowStream` helper and converts BMP/ICO to PNG or JPEG; `optimizeImage` throws since we do not emit BMP/ICO). Unknown bytes throw.
 
 ## `resize`
 

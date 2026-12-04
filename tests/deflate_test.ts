@@ -29,10 +29,10 @@ function idatZlib(png: Uint8Array): Uint8Array {
 }
 
 test("IDAT is a zlib stream node can inflate (empty-ish 1x1)", () => {
-  const png = encodePng(createPixelBuffer(1, 1), { colorType: "rgba", effort: "fast" });
+  const png = encodePng(createPixelBuffer(1, 1), { colorType: "rgba" });
   const raw = inflateSync(idatZlib(png));
   assert.equal(raw.length, 1 + 4);
-  assert.equal(raw[0], 1); // "fast" always uses the sub filter
+  assert.ok((raw[0] ?? 99) <= 4);
 });
 
 test("deflateRaw stored blocks (level 0) inflate", () => {
@@ -47,7 +47,7 @@ test("deflateRaw stored blocks (level 0) inflate", () => {
   assert.deepEqual(new Uint8Array(inflateRawSync(compressed)), data);
 });
 
-test("repetitive scanlines compress and inflate at effort strong", () => {
+test("repetitive scanlines compress and inflate", () => {
   const img = createPixelBuffer(64, 8);
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 64; x++) {
@@ -58,7 +58,7 @@ test("repetitive scanlines compress and inflate at effort strong", () => {
       img.data[i + 3] = 255;
     }
   }
-  const png = encodePng(img, { effort: "strong", colorType: "rgba" });
+  const png = encodePng(img, { colorType: "rgba" });
   const raw = inflateSync(idatZlib(png));
   assert.ok(raw.length > 0);
   assert.ok(idatZlib(png).length < raw.length);

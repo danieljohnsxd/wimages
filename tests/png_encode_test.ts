@@ -4,7 +4,6 @@ import { test } from "node:test";
 import { createPixelBuffer, encodePng } from "../dist/index.js";
 import type { PixelBuffer, PngEncodeOptions } from "../dist/index.js";
 import { decodePngRgba, parsePngChunks, readPngIhdr } from "./png_decode_helper.ts";
-import { untyped } from "./untyped.ts";
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
@@ -209,7 +208,7 @@ test("transparent palette color roundtrips", () => {
   assertRoundtrip(image);
 });
 
-test("solid 64x64 at default effort is smaller than raw RGBA", () => {
+test("solid 64x64 is smaller than raw RGBA", () => {
   const image = fillPixels(64, 64, () => [40, 80, 120, 255]);
   const png = encodePng(image);
   assert.ok(png.length < 64 * 64 * 4);
@@ -217,43 +216,21 @@ test("solid 64x64 at default effort is smaller than raw RGBA", () => {
   assert.deepEqual(decoded.data, image.data);
 });
 
-test("effort fast and strong both roundtrip", () => {
-  const image = fillPixels(8, 8, (x, y) => {
-    const on = (x + y) % 2 === 0;
-    return on ? [0, 0, 0, 255] : [255, 255, 255, 255];
-  });
-  assertRoundtrip(image, { effort: "fast" });
-  assertRoundtrip(image, { effort: "strong" });
-});
-
-test("effort defaults to fast; fast uses sub filter plus level-2-class deflate", () => {
-  const image = fillPixels(16, 8, (x, y) => [x * 16, y * 32, 90, 255]);
-  const def = encodePng(image);
-  assert.deepEqual(def, encodePng(image, { effort: "fast" }));
-  assert.notDeepEqual(def, encodePng(image, { effort: "strong" }));
-  const fast = encodePng(image, { effort: "fast" });
-  assert.ok(scanlineFilterTypes(fast).every((t) => t === FILTER_SUB));
-  assert.equal(zlibFlevel(fast), 1);
-});
-
-test("effort strong uses adaptive filters and max deflate effort", () => {
+test("encodePng uses adaptive filters and level-6 deflate", () => {
   const image = fillPixels(32, 16, (x, y) => [x * 8, y * 16, (x * 7 + y * 13) & 255, 255]);
-  const fast = encodePng(image, { effort: "fast" });
-  const strong = encodePng(image, { effort: "strong" });
-  assertRoundtrip(image, { effort: "strong" });
-  const types = scanlineFilterTypes(strong);
+  const png = assertRoundtrip(image);
+  const types = scanlineFilterTypes(png);
   assert.ok(
     types.some((t) => t !== FILTER_SUB),
     `filters=${types.join(",")}`,
   );
-  assert.equal(zlibFlevel(strong), 3);
-  assert.ok(strong.length < fast.length, `strong=${strong.length} fast=${fast.length}`);
+  assert.equal(zlibFlevel(png), 2);
 });
 
 test("encodePng is deterministic", () => {
   const image = fillPixels(10, 6, (x, y) => [x * 20, y * 30, 64, 255]);
-  const a = encodePng(image, { effort: "fast" });
-  const b = encodePng(image, { effort: "fast" });
+  const a = encodePng(image);
+  const b = encodePng(image);
   assert.deepEqual(a, b);
 });
 
@@ -267,12 +244,6 @@ test("rejects invalid dimensions", () => {
 test("rejects mismatched RGBA length", () => {
   assert.throws(() => encodePng({ width: 2, height: 2, data: new Uint8Array(4) }), RangeError);
   assert.throws(() => encodePng({ width: 1, height: 1, data: new Uint8Array(3) }), RangeError);
-});
-
-test("rejects bad effort", () => {
-  const image = createPixelBuffer(1, 1);
-  assert.throws(() => encodePng(image, { effort: untyped("slow") }), RangeError);
-  assert.throws(() => encodePng(image, { effort: untyped("9") }), RangeError);
 });
 
 test("rejects forcing gray on a color image", () => {
@@ -305,7 +276,7 @@ test("auto encodes 2-color gray as 1-bit gray", () => {
   assert.equal(ihdr.colorType, 0);
 });
 
-test("encodePng IDAT inflates with node:zlib at both efforts and all color types", () => {
+test("encodePng IDAT inflates with node:zlib at all color types", () => {
   const noise = fillPixels(16, 16, (x, y) => [
     (x * 37 + y * 19) & 255,
     (x * 11 + y * 53) & 255,
@@ -339,16 +310,11 @@ test("encodePng IDAT inflates with node:zlib at both efforts and all color types
     { name: "gray", image: gray, colorType: "gray" },
   ];
 
-  for (const effort of ["fast", "strong"] as const) {
-    for (const c of cases) {
-      const png = encodePng(c.image, { effort, colorType: c.colorType });
-      const inflated = inflateSync(idatZlib(png));
-      assert.ok(
-        inflated.length > 0,
-        `${c.name} ${effort}: node:zlib inflated ${inflated.length} bytes`,
-      );
-      const decoded = decodePngRgba(png);
-      assert.deepEqual(decoded.data, c.image.data, `${c.name} ${effort} pixels`);
-    }
+  for (const c of cases) {
+    const png = encodePng(c.image, { colorType: c.colorType });
+    const inflated = inflateSync(idatZlib(png));
+    assert.ok(inflated.length > 0, `${c.name}: node:zlib inflated ${inflated.length} bytes`);
+    const decoded = decodePngRgba(png);
+    assert.deepEqual(decoded.data, c.image.data, `${c.name} pixels`);
   }
 });

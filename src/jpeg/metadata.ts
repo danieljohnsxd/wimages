@@ -314,11 +314,16 @@ export function stripJpegMetadata(bytes: Uint8Array, orientation: number): Uint8
       out.writeBytes(bytes.subarray(start, end));
       continue;
     }
-    removed = true;
     if (marker === 0xe1 && !wroteOrientation) {
-      writeApp1(out, buildExifOrientationPayload(orientation));
+      const oriPayload = buildExifOrientationPayload(orientation);
+      if (payload.length !== oriPayload.length || !hasPrefix(payload, oriPayload)) {
+        removed = true;
+      }
+      writeApp1(out, oriPayload);
       wroteOrientation = true;
+      continue;
     }
+    removed = true;
   }
   return removed ? out.finish() : bytes;
 }

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Pure TypeScript/JavaScript codecs for **PNG, JPEG, and GIF** (WebP is a goal, not shipped — do not advertise it in `package.json` until it exists). No Rust, no WASM, no canvas, no `ImageDecoder`, no `node:*` in library code. Same ESM build on **Node 24**, **Deno**, **Bun**, **Cloudflare Workers**, and modern evergreen browsers.
+Pure TypeScript/JavaScript codecs for **PNG, APNG, JPEG, GIF, and WebP** (lossy VP8 + lossless VP8L decode, lossless VP8L encode; plus BMP and ICO decode). No Rust, no WASM, no canvas, no `ImageDecoder`, no `node:*` in library code. Same ESM build on **Node 24**, **Deno**, **Bun**, **Cloudflare Workers**, and modern evergreen browsers.
 
 Pixels in, bytes out. Typed arrays + `Error` only.
 
@@ -10,7 +10,7 @@ Pixels in, bytes out. Typed arrays + `Error` only.
 
 Numeric knobs (`level` 0–9, zstd’s −8…22) are the _implementation’s_ scale. A pure-JS codec exposes only a couple of boundaries the runtime actually has, so the public API names those and nothing else:
 
-- PNG: `effort: "fast" | "strong"`. JPEG: `quality: "small" | "balanced" | "high"`. GIF: `dither: "none" | "floyd-steinberg"`.
+- JPEG: `quality: "small" | "balanced" | "high"`. GIF: `dither: "none" | "floyd-steinberg"`. PNG, APNG, and lossless WebP use one tuned sweet-spot encoder (no `effort` knob).
 - A number survives only where it is an interop convention users already speak (JPEG `quality: 80`). Never add a numeric tuning knob because the implementation happens to have one.
 - The consumer-facing entry point is the product operation, not the codec: `shrinkImage(bytes, { maxSide, maxBytes })`. Codec functions stay exported for people who need them.
 - Defaults are what an upload path wants: upright pixels, alpha composited on white, JPEG for photos, PNG for graphics/alpha, no private metadata (EXIF/XMP stripped; the ICC profile is kept because it defines the colors).
@@ -84,6 +84,6 @@ This repo is designed to be hermetic in cloud agent environments (Codex Cloud, C
      `node --expose-gc scripts/bench.ts --filter jpeg --runs 3 --compare /tmp/base.json`
   3. Before finishing, run the full gate: `pnpm check && pnpm test && pnpm bench:check`.
 - **Memory invariants (do not regress)**:
-  - `shrinkImage` streams **baseline JPEG** (2-MCU-row ring strip), **progressive JPEG** (compact 1/4/16-coeff scaled storage + 64-bit refinement mask), **sequential PNG** (64 KB sliding-window inflate + 2 scanline buffers), and **animated GIF/APNG** (single reusable canvas frame-by-frame) straight into a bounded ring-buffer resizer (`createRowResizer`, with streaming crop/`fit: "cover"`). Never re-introduce a full-resolution RGBA buffer, a full `dstW × srcH` Float32 resize intermediate, or full-size multi-frame decode arrays on `shrinkImage`.
-  - 21 MP baseline JPEG, 21 MP progressive JPEG, and 21 MP sequential PNG `shrinkImage → 2048` (plus 40-frame GIF shrink) must stay well inside 64 MB extra working memory (`pnpm bench:mem:check`), so 21 MP uploads succeed in Cloudflare Workers (128 MB) and Convex isolates (64 MB).
+  - `shrinkImage` streams **baseline JPEG** (2-MCU-row ring strip), **progressive JPEG** (compact 1/4/16-coeff scaled storage + 64-bit refinement mask), **sequential PNG** (64 KB sliding-window inflate + 2 scanline buffers), **lossy WebP (`VP8 `)** (2-macroblock-row sliding ring + fancy 4:2:0 upsampling), **BMP**, and **animated GIF/APNG** (single reusable canvas frame-by-frame) straight into a bounded ring-buffer resizer (`createRowResizer`, with streaming crop/`fit: "cover"`). Never re-introduce a full-resolution RGBA buffer, a full `dstW × srcH` Float32 resize intermediate, or full-size multi-frame decode arrays on `shrinkImage`.
+  - 21 MP baseline JPEG, 21 MP progressive JPEG, 21 MP sequential PNG, and 21 MP lossy VP8 WebP `shrinkImage → 2048` (plus 40-frame GIF shrink and 12 MP VP8L decode) must stay well inside 64 MB extra working memory (`pnpm bench:mem:check`), so 21 MP uploads succeed in Cloudflare Workers (128 MB) and Convex isolates (64 MB).
   - Never trade compression ratio or pixel accuracy for speed without an explicit test and ledger note; verify output byte sizes in `bench.ts` stay equal or smaller.

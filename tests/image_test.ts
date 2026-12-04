@@ -270,17 +270,13 @@ function noisyGif(frames: number, width: number, height: number): Uint8Array {
   return encodeGif(list, { loop: 0, dither: "none" });
 }
 
-function twoFrameApng(
-  width: number,
-  height: number,
-  effort: "fast" | "strong" = "fast",
-): Uint8Array {
+function twoFrameApng(width: number, height: number): Uint8Array {
   return encodeApng(
     [
       { image: solid(width, height, 220, 20, 20), delay: 100 },
       { image: solid(width, height, 20, 20, 220), delay: 100 },
     ],
-    { loop: 0, effort },
+    { loop: 0 },
   );
 }
 
@@ -306,18 +302,15 @@ test("decodeImage throws on unknown bytes", () => {
 
 test("decodeImage names recognizable unsupported formats", () => {
   const webp = new Uint8Array(12);
-  webp.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
-  assert.throws(() => decodeImage(webp), /decodeImage: WebP is not supported/);
+  webp.set([0x52, 0x49, 0x46, 0x46, 4, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+  assert.throws(() => decodeImage(webp), /WebP: missing image chunk/);
   const heic = new Uint8Array(12);
   heic.set([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63]);
   assert.throws(() => decodeImage(heic), /decodeImage: HEIC is not supported/);
   const avif = new Uint8Array(12);
   avif.set([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66]);
   assert.throws(() => decodeImage(avif), /decodeImage: AVIF is not supported/);
-  assert.throws(
-    () => decodeImage(new Uint8Array([0x42, 0x4d, 0, 0])),
-    /decodeImage: BMP is not supported/,
-  );
+  assert.throws(() => decodeImage(new Uint8Array([0x42, 0x4d, 0, 0])), /BMP: truncated header/);
   assert.throws(
     () => decodeImage(new Uint8Array([0x49, 0x49, 0x2a, 0x00])),
     /decodeImage: TIFF is not supported/,
@@ -421,8 +414,8 @@ test("decodeImage forwards maxPixels", () => {
   assert.throws(() => decodeImage(jpeg, { maxPixels: 10 }), /maxPixels/);
 });
 
-test("optimizeImage on a strong PNG returns the same object", () => {
-  const png = encodePng(solid(12, 8, 10, 20, 30), { effort: "strong" });
+test("optimizeImage on an already-optimal PNG returns the same object", () => {
+  const png = encodePng(solid(12, 8, 10, 20, 30));
   const result = optimizeImage(png);
   assert.equal(result.changed, false);
   assert.equal(result.format, "png");
@@ -430,9 +423,15 @@ test("optimizeImage on a strong PNG returns the same object", () => {
   assert.equal(result.bytes, png);
 });
 
-test("optimizeImage on a fast PNG returns smaller pixel-identical bytes", () => {
-  const src = fillPhoto(48, 32);
-  const png = encodePng(src, { effort: "fast" });
+test("optimizeImage on an unoptimized RGBA PNG returns smaller pixel-identical bytes", () => {
+  const src = fillPixels(48, 32, (x, y) => {
+    const idx = ((x >> 3) + (y >> 3)) % 4;
+    if (idx === 0) return [220, 40, 40, 255];
+    if (idx === 1) return [40, 180, 60, 255];
+    if (idx === 2) return [40, 80, 220, 255];
+    return [240, 240, 240, 255];
+  });
+  const png = encodePng(src, { colorType: "rgba" });
   const result = optimizeImage(png);
   assert.equal(result.changed, true);
   assert.equal(result.format, "png");
@@ -472,7 +471,7 @@ test("optimizeImage keepMetadata preserves EXIF/ICC/XMP; default strips EXIF/XMP
   const img = fillPixels(8, 4, (x) => (x < 4 ? [220, 20, 20, 255] : [20, 20, 220, 255]));
   const metadata = sampleMetadata(1);
 
-  const png = encodePng(img, { effort: "fast", metadata });
+  const png = encodePng(img, { metadata });
   const pngKept = optimizeImage(png, { keepMetadata: true });
   assertMetaEqual(readImageMetadata(pngKept.bytes), readImageMetadata(png), "png keep");
   const pngStripped = optimizeImage(png);
@@ -496,7 +495,7 @@ test("optimizeImage keepMetadata preserves EXIF/ICC/XMP; default strips EXIF/XMP
 test("shrinkImage keepMetadata preserves EXIF/ICC/XMP; default strips EXIF/XMP, keeps ICC", () => {
   const img = fillPhoto(24, 16);
   const metadata = sampleMetadata(1);
-  const png = encodePng(img, { effort: "fast", metadata });
+  const png = encodePng(img, { metadata });
   const pngKept = shrinkImage(png, { format: "png", keepMetadata: true });
   assertMetaEqual(readImageMetadata(pngKept.bytes), readImageMetadata(png), "png shrink keep");
   const pngStripped = shrinkImage(png, { format: "png" });
@@ -574,7 +573,7 @@ test('format: "keep" keeps a still GIF as GIF', () => {
 test("invalid format throws RangeError", () => {
   const jpeg = encodeJpeg(solid(4, 4, 1, 2, 3));
   assert.throws(
-    () => shrinkImage(jpeg, { format: untyped("webp") }),
+    () => shrinkImage(jpeg, { format: untyped("avif") }),
     (err: unknown) => {
       assert.ok(err instanceof RangeError);
       assert.match(err.message, /shrinkImage: format must be/);
@@ -709,13 +708,13 @@ test('format: "jpeg" on an animated GIF yields the first frame', () => {
   assert.equal(decodeJpeg(result.bytes).width, 16);
 });
 
-test("optimizeImage re-encodes a fast APNG; shrink keeps it animated", () => {
-  const apng = twoFrameApng(20, 16, "fast");
+test("optimizeImage keeps an optimal APNG intact; shrink keeps it animated", () => {
+  const apng = twoFrameApng(20, 16);
   const optimized = optimizeImage(apng);
   assert.equal(optimized.format, "png");
   assert.equal(optimized.animated, true);
-  assert.equal(optimized.changed, true);
-  assert.ok(optimized.bytes.length < apng.length);
+  assert.equal(optimized.changed, false);
+  assert.equal(optimized.bytes, apng);
   assert.equal(decodeApng(optimized.bytes).frames.length, 2);
 
   const shrunk = shrinkImage(apng);

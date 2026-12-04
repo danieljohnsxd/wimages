@@ -1,0 +1,380 @@
+import { checkDimensions } from "../limits.ts";
+import { exifOrientation, type ImageMetadata } from "../metadata.ts";
+
+export type WebpChunk = {
+  readonly fourcc: string;
+  readonly data: Uint8Array;
+};
+
+export type WebpContainer = {
+  readonly width: number;
+  readonly height: number;
+  readonly animated: boolean;
+  readonly hasAlpha: boolean;
+  readonly orientation: number;
+  readonly vp8: Uint8Array | undefined;
+  readonly vp8l: Uint8Array | undefined;
+  readonly alph: Uint8Array | undefined;
+  readonly icc: Uint8Array | undefined;
+  readonly exif: Uint8Array | undefined;
+  readonly xmp: Uint8Array | undefined;
+};
+
+export function webpError(message: string): Error {
+  return new Error(`WebP: ${message}`);
+}
+
+export function webpRangeError(message: string): RangeError {
+  return new RangeError(`WebP: ${message}`);
+}
+
+function u16(b: Uint8Array, o: number): number {
+  const lo = b[o];
+  const hi = b[o + 1];
+  if (lo === undefined || hi === undefined) {
+    throw webpError("truncated data");
+  }
+  return lo | (hi << 8);
+}
+
+function u24(b: Uint8Array, o: number): number {
+  const b0 = b[o];
+  const b1 = b[o + 1];
+  const b2 = b[o + 2];
+  if (b0 === undefined || b1 === undefined || b2 === undefined) {
+    throw webpError("truncated data");
+  }
+  return (b0 | (b1 << 8) | (b2 << 16)) >>> 0;
+}
+
+function u32(b: Uint8Array, o: number): number {
+  const b0 = b[o];
+  const b1 = b[o + 1];
+  const b2 = b[o + 2];
+  const b3 = b[o + 3];
+  if (b0 === undefined || b1 === undefined || b2 === undefined || b3 === undefined) {
+    throw webpError("truncated data");
+  }
+  return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
+}
+
+function writeU32(out: Uint8Array, o: number, v: number): void {
+  out[o] = v & 0xff;
+  out[o + 1] = (v >>> 8) & 0xff;
+  out[o + 2] = (v >>> 16) & 0xff;
+  out[o + 3] = (v >>> 24) & 0xff;
+}
+
+function writeU24(out: Uint8Array, o: number, v: number): void {
+  out[o] = v & 0xff;
+  out[o + 1] = (v >>> 8) & 0xff;
+  out[o + 2] = (v >>> 16) & 0xff;
+}
+
+function readFourcc(b: Uint8Array, o: number): string {
+  const c0 = b[o];
+  const c1 = b[o + 1];
+  const c2 = b[o + 2];
+  const c3 = b[o + 3];
+  if (c0 === undefined || c1 === undefined || c2 === undefined || c3 === undefined) {
+    throw webpError("truncated chunk header");
+  }
+  return String.fromCharCode(c0, c1, c2, c3);
+}
+
+/** True when `bytes` starts with `RIFF....WEBP`. */
+export function hasWebpSignature(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  );
+}
+
+/** Strip optional `Exif\0\0` prefix some tools write into WebP EXIF chunks. */
+function normalizeWebpExif(raw: Uint8Array): Uint8Array {
+  if (
+    raw.length >= 6 &&
+    raw[0] === 0x45 &&
+    raw[1] === 0x78 &&
+    raw[2] === 0x69 &&
+    raw[3] === 0x66 &&
+    raw[4] === 0x00 &&
+    raw[5] === 0x00
+  ) {
+    return raw.subarray(6);
+  }
+  return raw;
+}
+
+/** Parse a RIFF/WEBP container without decoding image payloads. Validates `maxPixels`. */
+export function parseWebpContainer(bytes: Uint8Array, maxPixels?: number): WebpContainer {
+  if (!hasWebpSignature(bytes)) {
+    throw webpError("invalid signature");
+  }
+  const riffSize = u32(bytes, 4);
+  const end = Math.min(bytes.length, 8 + riffSize);
+  if (end < 12 || 8 + riffSize > bytes.length) {
+    throw webpError("truncated RIFF container");
+  }
+
+  let width = 0;
+  let height = 0;
+  let animated = false;
+  let hasAlpha = false;
+  let vp8: Uint8Array | undefined;
+  let vp8l: Uint8Array | undefined;
+  let alph: Uint8Array | undefined;
+  let icc: Uint8Array | undefined;
+  let exif: Uint8Array | undefined;
+  let xmp: Uint8Array | undefined;
+
+  let pos = 12;
+  while (pos + 8 <= end) {
+    const fourcc = readFourcc(bytes, pos);
+    const size = u32(bytes, pos + 4);
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + size;
+    if (dataEnd > end) {
+      throw webpError(`truncated ${fourcc} chunk`);
+    }
+    const payload = bytes.subarray(dataStart, dataEnd);
+    pos = dataEnd + (size & 1);
+
+    if (fourcc === "VP8X") {
+      if (payload.length < 10) {
+        throw webpError("truncated VP8X chunk");
+      }
+      const flags = payload[0] ?? 0;
+      animated = (flags & 0x02) !== 0;
+      hasAlpha = (flags & 0x10) !== 0;
+      width = u24(payload, 4) + 1;
+      height = u24(payload, 7) + 1;
+      checkDimensions("WebP", width, height, maxPixels);
+    } else if (fourcc === "VP8 " && vp8 === undefined) {
+      if (payload.length < 10) {
+        throw webpError("truncated VP8 header");
+      }
+      const tag = u24(payload, 0);
+      if ((tag & 1) !== 0) {
+        throw webpError("interframes are not supported");
+      }
+      if (payload[3] !== 0x9d || payload[4] !== 0x01 || payload[5] !== 0x2a) {
+        throw webpError("invalid VP8 start code");
+      }
+      const w = u16(payload, 6) & 0x3fff;
+      const h = u16(payload, 8) & 0x3fff;
+      checkDimensions("WebP", w, h, maxPixels);
+      if (width === 0) {
+        width = w;
+        height = h;
+      }
+      vp8 = payload;
+    } else if (fourcc === "VP8L" && vp8l === undefined) {
+      if (payload.length < 5) {
+        throw webpError("truncated VP8L header");
+      }
+      if (payload[0] !== 0x2f) {
+        throw webpError("invalid VP8L signature");
+      }
+      const bits = u32(payload, 1);
+      const w = (bits & 0x3fff) + 1;
+      const h = ((bits >>> 14) & 0x3fff) + 1;
+      if (((bits >>> 29) & 7) !== 0) {
+        throw webpError("unsupported VP8L version");
+      }
+      checkDimensions("WebP", w, h, maxPixels);
+      if (((bits >>> 28) & 1) !== 0) {
+        hasAlpha = true;
+      }
+      if (width === 0) {
+        width = w;
+        height = h;
+      }
+      vp8l = payload;
+    } else if (fourcc === "ALPH" && alph === undefined) {
+      hasAlpha = true;
+      alph = payload;
+    } else if (fourcc === "ANIM" || fourcc === "ANMF") {
+      animated = true;
+    } else if (fourcc === "ICCP" && icc === undefined) {
+      icc = payload;
+    } else if (fourcc === "EXIF" && exif === undefined) {
+      exif = normalizeWebpExif(payload);
+    } else if (fourcc === "XMP " && xmp === undefined) {
+      xmp = payload;
+    }
+  }
+
+  if (width === 0 || height === 0) {
+    throw webpError("missing image chunk");
+  }
+  const orientation = exif === undefined ? 1 : exifOrientation(exif);
+  return {
+    width,
+    height,
+    animated,
+    hasAlpha,
+    orientation,
+    vp8,
+    vp8l,
+    alph,
+    icc,
+    exif,
+    xmp,
+  };
+}
+
+/** Read EXIF / ICC / XMP from a WebP container. Enforces `maxPixels`. */
+export function readWebpMetadata(bytes: Uint8Array, maxPixels?: number): ImageMetadata {
+  const c = parseWebpContainer(bytes, maxPixels);
+  const out: { exif?: Uint8Array; icc?: Uint8Array; xmp?: Uint8Array } = {};
+  if (c.exif !== undefined && c.exif.length > 0) {
+    out.exif = c.exif;
+  }
+  if (c.icc !== undefined && c.icc.length > 0) {
+    out.icc = c.icc;
+  }
+  if (c.xmp !== undefined && c.xmp.length > 0) {
+    out.xmp = c.xmp;
+  }
+  return out;
+}
+
+/** Wrap raw chunks into a padded RIFF/WEBP container. */
+export function writeWebpChunks(chunks: readonly WebpChunk[]): Uint8Array {
+  let payloadBytes = 4; // "WEBP"
+  for (let i = 0; i < chunks.length; i++) {
+    const ch = chunks[i];
+    if (ch === undefined) {
+      continue;
+    }
+    payloadBytes += 8 + ch.data.length + (ch.data.length & 1);
+  }
+  const out = new Uint8Array(8 + payloadBytes);
+  // "RIFF"
+  out[0] = 0x52;
+  out[1] = 0x49;
+  out[2] = 0x46;
+  out[3] = 0x46;
+  writeU32(out, 4, payloadBytes);
+  // "WEBP"
+  out[8] = 0x57;
+  out[9] = 0x45;
+  out[10] = 0x42;
+  out[11] = 0x50;
+
+  let pos = 12;
+  for (let i = 0; i < chunks.length; i++) {
+    const ch = chunks[i];
+    if (ch === undefined) {
+      continue;
+    }
+    out[pos] = ch.fourcc.charCodeAt(0) & 0xff;
+    out[pos + 1] = ch.fourcc.charCodeAt(1) & 0xff;
+    out[pos + 2] = ch.fourcc.charCodeAt(2) & 0xff;
+    out[pos + 3] = ch.fourcc.charCodeAt(3) & 0xff;
+    writeU32(out, pos + 4, ch.data.length);
+    out.set(ch.data, pos + 8);
+    pos += 8 + ch.data.length + (ch.data.length & 1);
+  }
+  return out;
+}
+
+/** Build a 10-byte VP8X chunk payload. */
+export function buildVp8x(
+  width: number,
+  height: number,
+  flags: {
+    readonly icc?: boolean;
+    readonly alpha?: boolean;
+    readonly exif?: boolean;
+    readonly xmp?: boolean;
+    readonly animated?: boolean;
+  },
+): Uint8Array {
+  const out = new Uint8Array(10);
+  let f = 0;
+  if (flags.icc === true) {
+    f |= 0x20;
+  }
+  if (flags.alpha === true) {
+    f |= 0x10;
+  }
+  if (flags.exif === true) {
+    f |= 0x08;
+  }
+  if (flags.xmp === true) {
+    f |= 0x04;
+  }
+  if (flags.animated === true) {
+    f |= 0x02;
+  }
+  out[0] = f;
+  writeU24(out, 4, width - 1);
+  writeU24(out, 7, height - 1);
+  return out;
+}
+
+/**
+ * Strip private metadata (`EXIF`, `XMP `) from a WebP container in place while
+ * keeping image chunks (`VP8 `, `VP8L`, `ALPH`), `ICCP`, and an optional
+ * one-tag orientation `EXIF`. Returns `bytes` unchanged if nothing was removed.
+ */
+export function stripWebpMetadata(
+  bytes: Uint8Array,
+  orientationExif: Uint8Array | undefined,
+): Uint8Array {
+  const c = parseWebpContainer(bytes);
+  if (c.animated) {
+    throw webpError("animated WebP is not supported");
+  }
+  const hasIcc = c.icc !== undefined && c.icc.length > 0;
+  const hasExif = orientationExif !== undefined && orientationExif.length > 0;
+  const needVp8x = hasIcc || hasExif || c.alph !== undefined;
+  const chunks: WebpChunk[] = [];
+  if (needVp8x) {
+    chunks.push({
+      fourcc: "VP8X",
+      data: buildVp8x(c.width, c.height, {
+        icc: hasIcc,
+        alpha: c.hasAlpha,
+        exif: hasExif,
+      }),
+    });
+  }
+  if (c.icc !== undefined && c.icc.length > 0) {
+    chunks.push({ fourcc: "ICCP", data: c.icc });
+  }
+  if (c.alph !== undefined) {
+    chunks.push({ fourcc: "ALPH", data: c.alph });
+  }
+  if (c.vp8l !== undefined) {
+    chunks.push({ fourcc: "VP8L", data: c.vp8l });
+  } else if (c.vp8 !== undefined) {
+    chunks.push({ fourcc: "VP8 ", data: c.vp8 });
+  }
+  if (orientationExif !== undefined && orientationExif.length > 0) {
+    chunks.push({ fourcc: "EXIF", data: orientationExif });
+  }
+  const out = writeWebpChunks(chunks);
+  if (out.length === bytes.length) {
+    let same = true;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i] !== bytes[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) {
+      return bytes;
+    }
+  }
+  return out;
+}

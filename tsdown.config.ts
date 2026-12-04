@@ -10,6 +10,7 @@ export default defineConfig({
     png: "src/entry/png.ts",
     jpeg: "src/entry/jpeg.ts",
     gif: "src/entry/gif.ts",
+    webp: "src/entry/webp.ts",
     resize: "src/entry/resize.ts",
   },
   format: ["esm"],

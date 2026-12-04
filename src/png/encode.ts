@@ -10,12 +10,6 @@ import { prepareRowPacker } from "./pack.ts";
 import { quantizeToPalette } from "./quantize.ts";
 
 export type PngEncodeOptions = {
-  /**
-   * `"fast"` (default): greedy LZ77, sub filter — the upload/encode default.
-   * `"strong"`: lazy LZ77 + deep chains, adaptive per-row filter; slower, fewer bytes.
-   * Product-layer `optimizeImage` asks for `"strong"` explicitly.
-   */
-  readonly effort?: "fast" | "strong";
   /** Default "auto". */
   readonly colorType?: PngColorKind | "auto";
   /** When set (2–256), remap RGBA to at most this many colors via median-cut. */
@@ -49,18 +43,6 @@ const COLOR_TYPES = new Set<PngColorKind | "auto">([
   "palette",
 ]);
 
-const EFFORTS = new Set<NonNullable<PngEncodeOptions["effort"]>>(["fast", "strong"]);
-
-export function resolvePngEffort(
-  effort: PngEncodeOptions["effort"],
-): NonNullable<PngEncodeOptions["effort"]> {
-  const value = effort ?? "fast";
-  if (!EFFORTS.has(value)) {
-    throw pngRangeError('effort must be "fast" or "strong"');
-  }
-  return value;
-}
-
 function resolveColorType(colorType: PngEncodeOptions["colorType"]): PngColorKind | "auto" {
   const value = colorType ?? "auto";
   if (!COLOR_TYPES.has(value)) {
@@ -81,29 +63,22 @@ function resolveMaxColors(maxColors: number | undefined): number | undefined {
   return maxColors;
 }
 
-function effortConfig(effort: NonNullable<PngEncodeOptions["effort"]>): {
-  readonly level: number;
-  readonly filter: "sub" | "adaptive";
-} {
-  if (effort === "strong") {
-    return { level: 9, filter: "adaptive" };
-  }
-  // Level 2 (greedy, short chain): same class as 3, faster, and not larger on photo-like content.
-  return { level: 2, filter: "sub" };
-}
-
 /** Pack + filter + zlib one image. Shared by still PNG and APNG frame rectangles. */
 export function encodePngPayload(
   data: Uint8Array,
   width: number,
   height: number,
   analysis: ColorAnalysis,
-  effort: NonNullable<PngEncodeOptions["effort"]>,
 ): PngPayload {
-  const { level, filter } = effortConfig(effort);
   const packed = prepareRowPacker(data, width, height, analysis);
-  const filtered = filterRows(height, packed.stride, packed.bytesPerPixel, filter, packed.getRow);
-  const compressed = zlibDeflate(filtered, level);
+  const filtered = filterRows(
+    height,
+    packed.stride,
+    packed.bytesPerPixel,
+    "adaptive",
+    packed.getRow,
+  );
+  const compressed = zlibDeflate(filtered, 6);
   return {
     compressed,
     bitDepth: analysis.bitDepth,
@@ -132,7 +107,6 @@ export function buildIhdr(
 
 /** PNG encode: RGBA pixels in, PNG bytes out. Optional `maxColors` uses palette quantization. */
 export function encodePng(image: PixelBuffer, options?: PngEncodeOptions): Uint8Array {
-  const effort = resolvePngEffort(options?.effort);
   const colorType = resolveColorType(options?.colorType);
   const maxColors = resolveMaxColors(options?.maxColors);
 
@@ -157,7 +131,7 @@ export function encodePng(image: PixelBuffer, options?: PngEncodeOptions): Uint8
   } else {
     analysis = analyzeRgba(data, width, height, colorType);
   }
-  const payload = encodePngPayload(pixels, width, height, analysis, effort);
+  const payload = encodePngPayload(pixels, width, height, analysis);
 
   const parts: Uint8Array[] = [
     PNG_SIGNATURE,

@@ -185,7 +185,7 @@ test("encodePng round-trips EXIF, ICC, and XMP", () => {
   const exif = tiffFromApp1(buildExifOrientationPayload(8));
   const icc = patternBytes(2048, 3);
   const metadata = { exif, icc, xmp: SAMPLE_XMP };
-  const png = encodePng(img, { effort: "fast", metadata });
+  const png = encodePng(img, { metadata });
   const read = readImageMetadata(png);
   assertMetaEqual(read, metadata, "png roundtrip");
 });
@@ -323,7 +323,7 @@ test("readImageMetadata rejects a 23-byte 16384×16384 SOF bomb", () => {
 test("PNG round-trips a 100 KB XMP packet", () => {
   const img = tinyImage();
   const xmp = patternBytes(100_000, 5);
-  const png = encodePng(img, { effort: "fast", metadata: { xmp } });
+  const png = encodePng(img, { metadata: { xmp } });
   const read = readImageMetadata(png);
   assert.deepEqual(read.xmp, xmp);
 });
@@ -333,7 +333,6 @@ test("PNG writes iCCP before PLTE and all metadata before IDAT", () => {
   const png = encodePng(img, {
     colorType: "palette",
     maxColors: 8,
-    effort: "fast",
     metadata: {
       icc: patternBytes(64, 1),
       exif: tiffFromApp1(buildExifOrientationPayload(1)),

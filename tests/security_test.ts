@@ -151,7 +151,7 @@ test("probeImage enforces maxPixels across formats and names unsupported contain
   assert.throws(() => probeImage(encodePng(img), { maxPixels: 100 }), /maxPixels/);
   assert.throws(() => probeImage(encodeGif([img]), { maxPixels: 100 }), /maxPixels/);
 
-  assert.throws(() => probeImage(ascii("RIFF\x00\x00\x00\x00WEBP")), /WebP/);
+  assert.throws(() => probeImage(ascii("RIFF\x04\x00\x00\x00WEBP")), /WebP/);
   assert.throws(() => probeImage(ascii("\x00\x00\x00\x18ftypheic")), /HEIC/);
   assert.throws(() => probeImage(ascii("not an image")), /unknown image format/i);
 });
