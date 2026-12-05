@@ -287,7 +287,7 @@ function readPalette(bytes: Uint8Array, dib: ParsedDib): Uint8Array {
 }
 
 function rowStride(width: number, bitCount: number): number {
-  return (((width * bitCount + 31) >>> 5) * 4) >>> 0;
+  return Math.floor((width * bitCount + 31) / 32) * 4;
 }
 
 /** Detect whether an uncompressed 32-bit BMP actually carries non-zero alpha values. */

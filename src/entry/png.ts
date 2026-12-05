@@ -1,7 +1,7 @@
 /** `wimages/png` — PNG codec only. */
 export { createPixelBuffer, type PixelBuffer } from "../pixels.ts";
 export { DEFAULT_MAX_PIXELS, type DecodeLimits } from "../limits.ts";
-export { decodePng } from "../png/decode.ts";
+export { decodePng, type PngDecodeOptions } from "../png/decode.ts";
 export { encodePng, type PngEncodeOptions } from "../png/encode.ts";
 export type { PngColorKind } from "../png/color.ts";
 export { quantizeToPalette } from "../png/quantize.ts";

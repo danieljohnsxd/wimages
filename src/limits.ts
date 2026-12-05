@@ -13,9 +13,8 @@ export const DEFAULT_MAX_PIXELS = 8192 * 6144;
 export type DecodeLimits = {
   /**
    * Maximum number of pixels one call may materialize, counting every frame of
-   * an animation (`width × height × frames`) and, for JPEG, the padded MCU grid.
-   * Headers declaring more throw before any pixel memory is reserved.
-   * Default 50,331,648 (50 MP).
+   * an animation (`width × height × frames`). Headers declaring more throw
+   * before any pixel memory is reserved. Default 50,331,648 (50 MP).
    */
   readonly maxPixels?: number;
 };

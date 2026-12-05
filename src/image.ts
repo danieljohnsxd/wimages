@@ -25,13 +25,7 @@ import { transcodeJpeg, type JpegTranscodeOptions } from "./jpeg/transcode.ts";
 import { checkDimensions, DEFAULT_MAX_PIXELS, type DecodeLimits } from "./limits.ts";
 import { exifOrientation, withExifOrientation, type ImageMetadata } from "./metadata.ts";
 import type { PixelBuffer } from "./pixels.ts";
-import {
-  concatBytes,
-  createChunk,
-  parsePngChunks,
-  PNG_SIGNATURE,
-  readUint32BE,
-} from "./png/chunk.ts";
+import { concatBytes, createChunk, parsePngChunks, PNG_SIGNATURE } from "./png/chunk.ts";
 import { rgbaKey } from "./png/color.ts";
 import { quantizeToPalette } from "./png/quantize.ts";
 import {
@@ -142,11 +136,12 @@ export type ShrinkOptions = DecodeLimits & {
   /** Hard ceiling on output bytes. Default 1 MiB (1_048_576). Throws if it cannot be met at the floor. */
   readonly maxBytes?: number;
   /**
-   * Default "auto": alpha or ≤256 colors → PNG; animations keep their container;
-   * JPEG stays JPEG. A PNG/GIF with >256 colors becomes JPEG only when it looks
-   * photographic (fraction of pixels equal to their left neighbor < 0.15).
-   * "keep": same container as the input. "jpeg" / "png" / "gif" force
-   * (an animation forced to JPEG is its first frame; forced to PNG is an APNG).
+   * Default `"auto"`: JPEG and opaque lossy WebP (`VP8 `) → JPEG; alpha or ≤256 colors → PNG;
+   * animations stay GIF or APNG; a PNG/GIF/VP8L with >256 colors becomes JPEG only when it
+   * looks photographic (fraction of pixels equal to their left neighbor < 0.15).
+   * `"keep"`: same container as the input (throws on BMP/ICO; resized lossy WebP emits lossless VP8L).
+   * `"jpeg"` / `"png"` / `"gif"` / `"webp"` force (`"webp"` emits lossless VP8L; an animation
+   * forced to JPEG or WebP becomes its first frame; forced to PNG becomes an APNG).
    */
   readonly format?: ShrinkFormat;
   /** JPEG starting point. Default "balanced". */
@@ -201,7 +196,6 @@ const MAX_APNG_DELAY_MS = 65535;
 
 const GIF87A = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] as const;
 const GIF89A = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] as const;
-const IHDR = [0x49, 0x48, 0x44, 0x52] as const;
 const FTYP = [0x66, 0x74, 0x79, 0x70] as const;
 
 const SHRINK_FORMATS = new Set<ShrinkFormat>(["auto", "keep", "jpeg", "png", "gif", "webp"]);
@@ -363,8 +357,8 @@ export function probeImage(bytes: Uint8Array, options?: DecodeLimits): ImageProb
 }
 
 /**
- * Decode PNG / JPEG / GIF / BMP / ICO into packed RGBA. GIF and APNG use the
- * first frame; ICO uses the highest-resolution entry. EXIF / eXIf orientation
+ * Decode PNG / JPEG / GIF / WebP / BMP / ICO into packed RGBA. GIF and APNG use
+ * the first frame; ICO uses the highest-resolution entry. EXIF / eXIf orientation
  * is applied (upright pixels). `animated` is true for multi-frame GIF / APNG.
  */
 export function decodeImage(
@@ -431,7 +425,15 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
     const metadata = carriedMetadata(rawMeta, keepMetadata);
     const orientation = exifOrientation(rawMeta.exif);
     const finish = (candidate: Uint8Array, out: OutputFormat, animated: boolean): OptimizeResult =>
-      finishOptimize(bytes, candidate, out, animated, keepMetadata, orientation);
+      finishOptimize(
+        bytes,
+        candidate,
+        out,
+        animated,
+        keepMetadata,
+        orientation,
+        options?.maxPixels,
+      );
     const animated = isAnimatedPngChunks(chunks);
     const ihdr = chunks[0];
     if (ihdr !== undefined && ihdr.type === "IHDR") {
@@ -456,7 +458,7 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
   const metadata = carriedMetadata(rawMeta, keepMetadata);
   const orientation = exifOrientation(rawMeta.exif);
   const finish = (candidate: Uint8Array, out: OutputFormat, animated: boolean): OptimizeResult =>
-    finishOptimize(bytes, candidate, out, animated, keepMetadata, orientation);
+    finishOptimize(bytes, candidate, out, animated, keepMetadata, orientation, options?.maxPixels);
 
   if (format === "jpeg") {
     return finish(transcodeJpeg(bytes, jpegTranscodeOptions(options, metadata)), "jpeg", false);
@@ -1150,9 +1152,9 @@ function shrinkJpeg(bytes: Uint8Array, ctx: ShrinkContext): ShrinkResult {
 }
 
 /**
- * EXIF / ICC / XMP as raw payloads. PNG and JPEG only; GIF and unknown bytes
- * yield `{}`. `maxPixels` is applied to the declared dimensions before the
- * JPEG marker walk / PNG chunk walk.
+ * EXIF / ICC / XMP as raw payloads. PNG, JPEG, and WebP; GIF, BMP, ICO, and
+ * unknown bytes yield `{}`. `maxPixels` is applied to the declared dimensions
+ * before the marker / chunk walk.
  */
 export function readImageMetadata(bytes: Uint8Array, options?: DecodeLimits): ImageMetadata {
   validateDecodeLimits("readImageMetadata", options);
@@ -1165,19 +1167,15 @@ function readMetadata(
   includeXmp: boolean,
 ): ImageMetadata {
   if (startsWith(bytes, PNG_SIGNATURE)) {
-    const header = peekPngIhdr(bytes);
-    if (header !== undefined) {
-      checkDimensions("PNG", header.width, header.height, options?.maxPixels);
-    }
-    return readPngMetadataFields(bytes, includeXmp);
+    return readPngMetadataFields(bytes, includeXmp, options?.maxPixels);
   }
   const b0 = bytes[0];
   const b1 = bytes[1];
   if (b0 === 0xff && b1 === 0xd8) {
-    return readJpegMetadata(bytes, options?.maxPixels);
+    return readJpegMetadata(bytes, options);
   }
   if (hasWebpSignature(bytes)) {
-    return readWebpMetadata(bytes, options?.maxPixels);
+    return readWebpMetadata(bytes, options);
   }
   return {};
 }
@@ -1352,7 +1350,7 @@ function rewriteStill(
       const stripped =
         metadata?.exif !== undefined || metadata?.xmp !== undefined
           ? bytes
-          : stripWebpMetadata(bytes, orientationExif(orientation));
+          : stripWebpMetadata(bytes, orientationExif(orientation), maxPixels);
       return stripped === bytes ? bytes.slice() : stripped;
     }
     const fileOrder = decodeWebp(bytes, ignoreOrientation(limits));
@@ -1894,6 +1892,7 @@ function finishOptimize(
   animated: boolean,
   keepMetadata: boolean,
   orientation: number,
+  maxPixels: number | undefined,
 ): OptimizeResult {
   if (candidate !== original && candidate.length < original.length) {
     return { bytes: candidate, format, animated, changed: true };
@@ -1903,7 +1902,7 @@ function finishOptimize(
   }
   let stripped: Uint8Array;
   try {
-    stripped = stripMetadata(original, format, orientation);
+    stripped = stripMetadata(original, format, orientation, maxPixels);
   } catch (error) {
     if (candidate === original) {
       throw error;
@@ -1920,7 +1919,12 @@ function webpEncodeOptions(metadata: ImageMetadata | undefined): WebpEncodeOptio
   return metadata === undefined ? undefined : { metadata };
 }
 
-function stripMetadata(bytes: Uint8Array, format: OutputFormat, orientation: number): Uint8Array {
+function stripMetadata(
+  bytes: Uint8Array,
+  format: OutputFormat,
+  orientation: number,
+  maxPixels: number | undefined,
+): Uint8Array {
   if (format === "jpeg") {
     return stripJpegMetadata(bytes, orientation);
   }
@@ -1928,37 +1932,9 @@ function stripMetadata(bytes: Uint8Array, format: OutputFormat, orientation: num
     return stripPngMetadata(bytes, orientationExif(orientation));
   }
   if (format === "webp") {
-    return stripWebpMetadata(bytes, orientationExif(orientation));
+    return stripWebpMetadata(bytes, orientationExif(orientation), maxPixels);
   }
   return stripGifMetadata(bytes);
-}
-
-/**
- * IHDR width / height / bit depth without walking the rest of the file.
- * Bit depth 16 is the lossless early-out: re-encoding would drop to 8-bit.
- */
-function peekPngIhdr(
-  bytes: Uint8Array,
-): { readonly width: number; readonly height: number; readonly bitDepth: number } | undefined {
-  if (bytes.length < 29 || !startsWith(bytes, PNG_SIGNATURE)) {
-    return undefined;
-  }
-  if (
-    bytes[12] !== IHDR[0] ||
-    bytes[13] !== IHDR[1] ||
-    bytes[14] !== IHDR[2] ||
-    bytes[15] !== IHDR[3]
-  ) {
-    return undefined;
-  }
-  if (readUint32BE(bytes, 8) !== 13) {
-    return undefined;
-  }
-  return {
-    width: readUint32BE(bytes, 16),
-    height: readUint32BE(bytes, 20),
-    bitDepth: bytes[24] ?? 0,
-  };
 }
 
 /** Exported for tests that assert the quality sequence actually encoded. */

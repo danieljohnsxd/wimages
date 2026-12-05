@@ -78,9 +78,22 @@ class Vp8lBitReader {
   }
 }
 
+const EMPTY_I32 = new Int32Array(0);
+const EMPTY_U16 = new Uint16Array(0);
+const EMPTY_U8 = new Uint8Array(0);
+/**
+ * Upper bound on VP8L meta-Huffman prefix groups so a tiny crafted image cannot
+ * specify 65,536 groups and amplify into hundreds of MB of Huffman LUTs.
+ */
+const MAX_VP8L_HUFFMAN_GROUPS = 2048;
+
 type PrefixTree = {
-  /** Non-negative when the entire tree has only one constant symbol (0 bits consumed). */
+  /**
+   * Non-negative for 1-symbol (`sym1 < 0`, 0 bits) and 2-symbol (`sym1 >= 0`, 1 bit)
+   * simple trees; `-1` for general LUT-backed Huffman trees.
+   */
   readonly single: number;
+  readonly sym1: number;
   /** Primary LUT: `(len << 16) | sym` when `len <= LUT_BITS`, or `0` for longer codes. */
   readonly lut: Int32Array;
   readonly maxLen: number;
@@ -117,11 +130,12 @@ function buildPrefixTree(lengths: Uint8Array): PrefixTree {
   if (nonZero === 1) {
     return {
       single: lastSym,
-      lut: new Int32Array(0),
+      sym1: -1,
+      lut: EMPTY_I32,
       maxLen: 0,
-      longCodes: new Uint16Array(0),
-      longLens: new Uint8Array(0),
-      longSyms: new Uint16Array(0),
+      longCodes: EMPTY_U16,
+      longLens: EMPTY_U8,
+      longSyms: EMPTY_U16,
     };
   }
 
@@ -172,11 +186,14 @@ function buildPrefixTree(lengths: Uint8Array): PrefixTree {
     }
   }
 
-  return { single: -1, lut, maxLen, longCodes, longLens, longSyms };
+  return { single: -1, sym1: -1, lut, maxLen, longCodes, longLens, longSyms };
 }
 
 function decodeTree(br: Vp8lBitReader, tree: PrefixTree): number {
   if (tree.single >= 0) {
+    if (tree.sym1 >= 0) {
+      return br.readBits(1) === 0 ? tree.single : tree.sym1;
+    }
     return tree.single;
   }
   const peek = br.peek(LUT_BITS);
@@ -209,31 +226,26 @@ function readPrefixTree(br: Vp8lBitReader, alphabetSize: number): PrefixTree {
     if (numSymbols === 1) {
       return {
         single: sym0,
-        lut: new Int32Array(0),
+        sym1: -1,
+        lut: EMPTY_I32,
         maxLen: 0,
-        longCodes: new Uint16Array(0),
-        longLens: new Uint8Array(0),
-        longSyms: new Uint16Array(0),
+        longCodes: EMPTY_U16,
+        longLens: EMPTY_U8,
+        longSyms: EMPTY_U16,
       };
     }
     const sym1 = br.readBits(8);
     if (sym1 >= alphabetSize) {
       throw webpError("VP8L simple symbol out of range");
     }
-    const lut = new Int32Array(LUT_SIZE);
-    const e0 = (1 << 16) | sym0;
-    const e1 = (1 << 16) | sym1;
-    for (let i = 0; i < LUT_SIZE; i += 2) {
-      lut[i] = e0;
-      lut[i + 1] = e1;
-    }
     return {
-      single: -1,
-      lut,
+      single: sym0,
+      sym1,
+      lut: EMPTY_I32,
       maxLen: 1,
-      longCodes: new Uint16Array(0),
-      longLens: new Uint8Array(0),
-      longSyms: new Uint16Array(0),
+      longCodes: EMPTY_U16,
+      longLens: EMPTY_U8,
+      longSyms: EMPTY_U16,
     };
   }
 
@@ -573,6 +585,10 @@ function decodeVp8lImageData(
       }
     }
     numGroups = maxGroup + 1;
+    const groupCap = Math.min(MAX_VP8L_HUFFMAN_GROUPS, Math.max(64, huffmanImage.length));
+    if (numGroups > groupCap) {
+      throw webpError(`VP8L Huffman group count (${numGroups}) exceeds limit (${groupCap})`);
+    }
   }
 
   const cacheSize = colorCacheBits > 0 ? 1 << colorCacheBits : 0;

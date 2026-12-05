@@ -6,20 +6,24 @@ import {
   decodeApng,
   decodeJpeg,
   decodePng,
+  decodeWebp,
   encodeApng,
   encodeGif,
   encodeJpeg,
   encodePng,
+  encodeWebp,
   optimizeImage,
   probeImage,
   readImageMetadata,
 } from "../dist/index.js";
+import { BitWriter } from "../src/deflate/bits.ts";
 import { inflateRaw } from "../src/deflate/inflate.ts";
 import { stripGifMetadata } from "../src/gif/optimize.ts";
 import { buildExifOrientationPayload } from "../src/jpeg/exif.ts";
 import { stripJpegMetadata } from "../src/jpeg/metadata.ts";
 import { concatBytes, createChunk, PNG_SIGNATURE } from "../src/png/chunk.ts";
 import { buildIhdr } from "../src/png/encode.ts";
+import { buildVp8x, stripWebpMetadata, writeWebpChunks } from "../src/webp/riff.ts";
 
 function makeTinyImage(w: number, h: number): ReturnType<typeof createPixelBuffer> {
   const buf = createPixelBuffer(w, h);
@@ -492,4 +496,75 @@ test("stripGifMetadata rejects truncated tables/sub-blocks and tolerates 0x00 pa
   const padded = concatBytes([gif.subarray(0, gif.length - 1), new Uint8Array([0x00, 0x3b])]);
   const stripped = stripGifMetadata(padded);
   assert.equal(stripped[stripped.length - 1], 0x3b);
+});
+
+test("VP8L rejects meta-Huffman group amplification bombs before allocating LUTs", () => {
+  // Craft a 4x4 VP8L bitstream with a 1x1 huffmanImage whose single pixel has
+  // R=255, G=255 -> numGroups = 65536 (would allocate ~655 MB of LUTs uncapped).
+  const bw = new BitWriter();
+  bw.writeBits(0x2f, 8); // VP8L signature
+  bw.writeBits(3, 14); // width - 1 = 3 (4 px)
+  bw.writeBits(3, 14); // height - 1 = 3 (4 px)
+  bw.writeBits(0, 1); // hasAlpha = 0
+  bw.writeBits(0, 3); // version = 0
+  bw.writeBits(0, 1); // no transforms
+  bw.writeBits(0, 1); // no color cache
+  bw.writeBits(1, 1); // use meta-Huffman
+  bw.writeBits(0, 3); // huffmanBits = 2 (tile = 4x4 -> 1x1 huffmanImage)
+  // Nested 1x1 huffmanImage: no color cache, 5 simple 1-symbol trees (G=255, R=255, B=0, A=255, dist=0)
+  bw.writeBits(0, 1); // no color cache
+  const writeSimple1 = (sym: number): void => {
+    bw.writeBits(1, 1); // isSimple
+    bw.writeBits(0, 1); // 1 symbol
+    bw.writeBits(1, 1); // 8-bit symbol
+    bw.writeBits(sym, 8);
+  };
+  writeSimple1(255); // green = 255
+  writeSimple1(255); // red = 255
+  writeSimple1(0); // blue = 0
+  writeSimple1(255); // alpha = 255
+  writeSimple1(0); // dist = 0
+  const vp8l = bw.finish();
+  const webp = writeWebpChunks([{ fourcc: "VP8L", data: vp8l }]);
+  assert.throws(() => decodeWebp(webp), /Huffman group count .* exceeds limit/);
+});
+
+test("WebP rejects VP8X/image chunk dimension mismatches and threads maxPixels into metadata strip", () => {
+  const valid = encodeWebp(makeTinyImage(4, 4));
+  // Extract raw VP8L chunk payload from valid WebP (12-byte RIFF + 8-byte chunk header).
+  const vp8lPayload = valid.subarray(20);
+  const mismatched = writeWebpChunks([
+    { fourcc: "VP8X", data: buildVp8x(64, 64, {}) },
+    { fourcc: "VP8L", data: vp8lPayload },
+  ]);
+  assert.throws(() => probeImage(mismatched), /VP8X dimensions do not match image chunk/);
+  assert.throws(() => decodeWebp(mismatched), /VP8X dimensions do not match image chunk/);
+
+  // stripWebpMetadata enforces explicit maxPixels (both below and above default).
+  const img16 = encodeWebp(makeTinyImage(16, 16)); // 256 px
+  assert.throws(() => stripWebpMetadata(img16, undefined, 100), /maxPixels/);
+  assert.doesNotThrow(() => stripWebpMetadata(img16, undefined, 1000));
+});
+
+test("ICO probeImage rejects zero and INT32_MIN embedded DIB heights", () => {
+  const makeIcoWithDibHeight = (rawHeight: number): Uint8Array => {
+    const out = new Uint8Array(6 + 16 + 40);
+    const dv = new DataView(out.buffer);
+    dv.setUint16(0, 0, true); // reserved
+    dv.setUint16(2, 1, true); // type = ICO
+    dv.setUint16(4, 1, true); // count = 1
+    out[6] = 16; // width
+    out[7] = 16; // height
+    dv.setUint32(14, 40, true); // bytesInRes
+    dv.setUint32(18, 22, true); // imageOffset
+    dv.setUint32(22, 40, true); // BITMAPINFOHEADER size
+    dv.setInt32(26, 16, true); // width
+    dv.setInt32(30, rawHeight, true); // height
+    return out;
+  };
+  assert.throws(() => probeImage(makeIcoWithDibHeight(0)), /invalid embedded DIB dimensions/);
+  assert.throws(
+    () => probeImage(makeIcoWithDibHeight(-2147483648)),
+    /invalid embedded DIB dimensions/,
+  );
 });

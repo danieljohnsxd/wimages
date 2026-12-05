@@ -9,6 +9,7 @@ import {
   encodePng,
   optimizeImage,
   probeImage,
+  readImageMetadata,
   shrinkImage,
   sniffImageFormat,
 } from "../dist/index.js";
@@ -114,4 +115,27 @@ test("root entry exports product helpers", () => {
   assert.equal(typeof decodeIco, "function");
   assert.equal(typeof optimizeImage, "function");
   assert.equal(typeof shrinkImage, "function");
+});
+
+test("readImageMetadata accepts { maxPixels } consistently across root and all subpaths", () => {
+  const buf = createPixelBuffer(16, 16); // 256 px
+  buf.data.fill(200);
+  const png = pngEntry.encodePng(buf);
+  const jpg = jpegEntry.encodeJpeg(buf);
+  const webp = webpEntry.encodeWebp(buf);
+
+  assert.deepEqual(readImageMetadata(png, { maxPixels: 1000 }), {});
+  assert.deepEqual(pngEntry.readImageMetadata(png, { maxPixels: 1000 }), {});
+  assert.throws(() => readImageMetadata(png, { maxPixels: 100 }), /maxPixels/);
+  assert.throws(() => pngEntry.readImageMetadata(png, { maxPixels: 100 }), /maxPixels/);
+
+  assert.deepEqual(readImageMetadata(jpg, { maxPixels: 1000 }), {});
+  assert.deepEqual(jpegEntry.readImageMetadata(jpg, { maxPixels: 1000 }), {});
+  assert.throws(() => readImageMetadata(jpg, { maxPixels: 100 }), /maxPixels/);
+  assert.throws(() => jpegEntry.readImageMetadata(jpg, { maxPixels: 100 }), /maxPixels/);
+
+  assert.deepEqual(readImageMetadata(webp, { maxPixels: 1000 }), {});
+  assert.deepEqual(webpEntry.readImageMetadata(webp, { maxPixels: 1000 }), {});
+  assert.throws(() => readImageMetadata(webp, { maxPixels: 100 }), /maxPixels/);
+  assert.throws(() => webpEntry.readImageMetadata(webp, { maxPixels: 100 }), /maxPixels/);
 });

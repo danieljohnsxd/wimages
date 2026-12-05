@@ -1,5 +1,6 @@
-# Deliberately small: lint + typecheck + the hermetic test suite on one Node.
-# Benchmarks are not CI — numbers are machine-local (see README "Numbers").
+# Deliberately small: lint + typecheck + the hermetic test suite on Node 24,
+# plus a Node 22 ESM runtime smoke check matching `engines.node >= 22`.
+# Benchmarks are not CI — numbers are machine-local (see README "Throughput").
 name: ci
 on:
   push:
@@ -19,3 +20,34 @@ jobs:
       - run: pnpm build
       - run: pnpm check
       - run: pnpm test
+
+  node22-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Smoke-test emitted ESM subpaths on Node 22
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import * as root from "./dist/index.js";
+            import * as png from "./dist/png.js";
+            import * as jpeg from "./dist/jpeg.js";
+            import * as gif from "./dist/gif.js";
+            import * as webp from "./dist/webp.js";
+            import * as rsz from "./dist/resize.js";
+            const img = root.createPixelBuffer(8, 8);
+            img.data.fill(200);
+            assert.equal(png.decodePng(png.encodePng(img)).width, 8);
+            assert.equal(jpeg.decodeJpeg(jpeg.encodeJpeg(img)).width, 8);
+            assert.equal(gif.decodeGif(gif.encodeGif(img)).width, 8);
+            assert.equal(webp.decodeWebp(webp.encodeWebp(img)).width, 8);
+            assert.equal(rsz.resize(img, { maxSide: 4 }).width, 4);
+            assert.equal(root.shrinkImage(webp.encodeWebp(img)).width, 8);
+          '

@@ -1,3 +1,4 @@
+import type { DecodeLimits } from "../limits.ts";
 import type { ImageMetadata } from "../metadata.ts";
 import { ByteWriter } from "./bits.ts";
 import {
@@ -141,8 +142,9 @@ function handleSof(marker: number, payload: Uint8Array, maxPixels: number | unde
   throw jpegError(named ?? `unsupported frame type 0xFF${marker.toString(16)}`);
 }
 
-/** Header-only: stop at SOS. Extended-XMP APP1 is skipped. */
-export function readJpegMetadata(bytes: Uint8Array, maxPixels?: number): ImageMetadata {
+/** Header-only: stop at SOS. Extended-XMP APP1 is skipped. Enforces `maxPixels`. */
+export function readJpegMetadata(bytes: Uint8Array, options?: DecodeLimits): ImageMetadata {
+  const maxPixels = options?.maxPixels;
   let pos = 2;
   let exif: Uint8Array | undefined;
   let xmp: Uint8Array | undefined;

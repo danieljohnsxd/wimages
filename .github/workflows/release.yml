@@ -1,12 +1,14 @@
-# Publish on a `v*` tag with npm provenance (OIDC trusted publishing; no token
-# secret). Configure the trusted publisher for this repo/workflow on npmjs.com
-# before the first tag.
+# Publish on a `v*` tag with pnpm + npm provenance (OIDC trusted publishing;
+# no NPM_TOKEN secret) and create a GitHub Release with generated notes.
+# Configure the trusted publisher for this repo/workflow on npmjs.com before
+# pushing a tag (for the very first 0.1.0 publish, create the package once on
+# npm, then attach Trusted Publisher → danieljohnsxd / wimages / release.yml).
 name: release
 on:
   push:
     tags: ["v*"]
 permissions:
-  contents: read
+  contents: write
   id-token: write
 jobs:
   publish:
@@ -19,8 +21,23 @@ jobs:
           node-version: 24
           cache: pnpm
           registry-url: https://registry.npmjs.org
+      - name: Verify tag matches package.json version
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const expected = `v${pkg.version}`;
+            const actual = process.env.GITHUB_REF_NAME;
+            if (actual !== expected) {
+              throw new Error(`Tag ${actual} does not match package.json version ${expected}`);
+            }
+          '
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm check
       - run: pnpm test
-      - run: npm publish --provenance --access public
+      - run: pnpm publish --provenance --access public --no-git-checks
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes

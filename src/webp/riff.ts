@@ -1,4 +1,4 @@
-import { checkDimensions } from "../limits.ts";
+import { checkDimensions, type DecodeLimits } from "../limits.ts";
 import { exifOrientation, type ImageMetadata } from "../metadata.ts";
 
 export type WebpChunk = {
@@ -154,9 +154,14 @@ export function parseWebpContainer(bytes: Uint8Array, maxPixels?: number): WebpC
       const flags = payload[0] ?? 0;
       animated = (flags & 0x02) !== 0;
       hasAlpha = (flags & 0x10) !== 0;
-      width = u24(payload, 4) + 1;
-      height = u24(payload, 7) + 1;
-      checkDimensions("WebP", width, height, maxPixels);
+      const w = u24(payload, 4) + 1;
+      const h = u24(payload, 7) + 1;
+      checkDimensions("WebP", w, h, maxPixels);
+      if (width !== 0 && !animated && (w !== width || h !== height)) {
+        throw webpError("VP8X dimensions do not match image chunk");
+      }
+      width = w;
+      height = h;
     } else if (fourcc === "VP8 " && vp8 === undefined) {
       if (payload.length < 10) {
         throw webpError("truncated VP8 header");
@@ -174,6 +179,8 @@ export function parseWebpContainer(bytes: Uint8Array, maxPixels?: number): WebpC
       if (width === 0) {
         width = w;
         height = h;
+      } else if (!animated && (w !== width || h !== height)) {
+        throw webpError("VP8X dimensions do not match image chunk");
       }
       vp8 = payload;
     } else if (fourcc === "VP8L" && vp8l === undefined) {
@@ -196,6 +203,8 @@ export function parseWebpContainer(bytes: Uint8Array, maxPixels?: number): WebpC
       if (width === 0) {
         width = w;
         height = h;
+      } else if (!animated && (w !== width || h !== height)) {
+        throw webpError("VP8X dimensions do not match image chunk");
       }
       vp8l = payload;
     } else if (fourcc === "ALPH" && alph === undefined) {
@@ -232,8 +241,8 @@ export function parseWebpContainer(bytes: Uint8Array, maxPixels?: number): WebpC
 }
 
 /** Read EXIF / ICC / XMP from a WebP container. Enforces `maxPixels`. */
-export function readWebpMetadata(bytes: Uint8Array, maxPixels?: number): ImageMetadata {
-  const c = parseWebpContainer(bytes, maxPixels);
+export function readWebpMetadata(bytes: Uint8Array, options?: DecodeLimits): ImageMetadata {
+  const c = parseWebpContainer(bytes, options?.maxPixels);
   const out: { exif?: Uint8Array; icc?: Uint8Array; xmp?: Uint8Array } = {};
   if (c.exif !== undefined && c.exif.length > 0) {
     out.exif = c.exif;
@@ -330,8 +339,9 @@ export function buildVp8x(
 export function stripWebpMetadata(
   bytes: Uint8Array,
   orientationExif: Uint8Array | undefined,
+  maxPixels?: number,
 ): Uint8Array {
-  const c = parseWebpContainer(bytes);
+  const c = parseWebpContainer(bytes, maxPixels);
   if (c.animated) {
     throw webpError("animated WebP is not supported");
   }

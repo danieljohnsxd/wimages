@@ -1,6 +1,7 @@
 import { zlibDeflate, zlibInflate } from "../deflate/zlib.ts";
+import { checkDimensions, type DecodeLimits } from "../limits.ts";
 import type { ImageMetadata } from "../metadata.ts";
-import { concatBytes, createChunk, parsePngChunks, type PngChunk } from "./chunk.ts";
+import { concatBytes, createChunk, parsePngChunks, readUint32BE, type PngChunk } from "./chunk.ts";
 
 const XMP_KEYWORD = "XML:com.adobe.xmp";
 const ICC_NAME = "ICC profile";
@@ -152,10 +153,10 @@ function packMetadata(
 /**
  * Walks until IEND (skipping `IDAT`/`fdAT` payloads). Ancillary CRC failures
  * are skipped. Only the first `iCCP` is inflated (4 MiB cap), and compressed
- * XMP is skipped unless requested (16 MiB cap).
+ * XMP is skipped unless requested (16 MiB cap). Enforces `maxPixels` on `IHDR`.
  */
-export function readPngMetadata(bytes: Uint8Array): ImageMetadata {
-  return readPngMetadataFields(bytes, true);
+export function readPngMetadata(bytes: Uint8Array, options?: DecodeLimits): ImageMetadata {
+  return readPngMetadataFields(bytes, true, options?.maxPixels);
 }
 
 export function readPngMetadataFromChunks(
@@ -181,8 +182,22 @@ export function readPngMetadataFromChunks(
   return packMetadata(exif, icc, xmp);
 }
 
-export function readPngMetadataFields(bytes: Uint8Array, includeXmp: boolean): ImageMetadata {
-  return readPngMetadataFromChunks(parsePngChunks(bytes, { skipPixelData: true }), includeXmp);
+export function readPngMetadataFields(
+  bytes: Uint8Array,
+  includeXmp: boolean,
+  maxPixels?: number,
+): ImageMetadata {
+  return readPngMetadataFromChunks(
+    parsePngChunks(bytes, {
+      skipPixelData: true,
+      onIhdr: (data) => {
+        if (data.length >= 8) {
+          checkDimensions("PNG", readUint32BE(data, 0), readUint32BE(data, 4), maxPixels);
+        }
+      },
+    }),
+    includeXmp,
+  );
 }
 
 function isXmpItxt(data: Uint8Array): boolean {

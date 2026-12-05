@@ -1,5 +1,6 @@
 /**
- * wimages — pure TypeScript PNG / JPEG / GIF codecs and a photo-upload shrinker (ES2022 ESM).
+ * wimages — pure TypeScript PNG, APNG, JPEG, GIF, and WebP codecs (plus BMP/ICO decode)
+ * and a photo-upload shrinker (ES2022 ESM).
  *
  * Host-neutral: typed arrays only. No Node builtins, no canvas, no WASM.
  */
@@ -16,6 +17,7 @@ export {
   type ImageProbe,
   type OptimizeOptions,
   type OptimizeResult,
+  type ShrinkFormat,
   type ShrinkOptions,
   type ShrinkResult,
 } from "./image.ts";
@@ -34,7 +36,7 @@ export { createPixelBuffer, type PixelBuffer } from "./pixels.ts";
 export { DEFAULT_MAX_PIXELS, type DecodeLimits } from "./limits.ts";
 
 // Codecs
-export { decodePng } from "./png/decode.ts";
+export { decodePng, type PngDecodeOptions } from "./png/decode.ts";
 export { encodePng, type PngEncodeOptions } from "./png/encode.ts";
 export type { PngColorKind } from "./png/color.ts";
 export { quantizeToPalette } from "./png/quantize.ts";
@@ -51,7 +53,7 @@ export { encodeJpeg, type JpegEncodeOptions } from "./jpeg/encode.ts";
 export { transcodeJpeg, type JpegTranscodeOptions } from "./jpeg/transcode.ts";
 export { decodeGif, type GifDecodeResult } from "./gif/decode.ts";
 export { encodeGif, type GifEncodeOptions, type GifFrame } from "./gif/encode.ts";
-export { optimizeGif } from "./gif/optimize.ts";
+export { optimizeGif, type GifOptimizeResult } from "./gif/optimize.ts";
 export {
   decodeWebp,
   encodeWebp,
