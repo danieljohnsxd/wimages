@@ -183,7 +183,7 @@ export function peekIcoBestHeader(
     throw icoError("invalid embedded DIB dimensions");
   }
   const absH = rawH < 0 ? -rawH : rawH;
-  const height = absH >> 1;
+  const height = Math.max(1, absH >> 1);
   checkDimensions("ICO", width, height, maxPixels);
   return { width, height };
 }

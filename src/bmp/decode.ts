@@ -198,7 +198,7 @@ function parseDibHeader(
       aMask = u32(bytes, maskBase + 12);
       explicitAlphaMask = true;
     }
-    if (dibSize === 40) {
+    if (dibSize === 40 || (dibSize === 52 && hasAlphaMask)) {
       maskEndOffset = maskBase + maskBytes;
     }
   } else if (bitCount === 16) {
@@ -559,7 +559,8 @@ function decodeDibInternal(
 
   // ICO DIB entries include a 1-bpp bottom-up AND transparency mask immediately
   // after the XOR pixel data. Apply it whenever the XOR image has no real alpha.
-  if (applyIcoAndMask && !useAlpha) {
+  const hasXorAlpha = useAlpha || (dib.bitCount === 16 && dib.explicitAlphaMask && dib.aMask !== 0);
+  if (applyIcoAndMask && !hasXorAlpha) {
     const maskOffset = dib.dataOffset + xorBytes;
     const maskStride = rowStride(width, 1);
     if (maskOffset + maskStride * height <= bytes.length) {

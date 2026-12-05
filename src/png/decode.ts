@@ -287,8 +287,8 @@ function parsePalette(
   plte: Uint8Array,
   trns: Uint8Array | undefined,
 ): Array<{ r: number; g: number; b: number; a: number }> {
-  if (plte.length === 0 || plte.length % 3 !== 0) {
-    throw pngError("PLTE length must be a non-zero multiple of 3");
+  if (plte.length === 0 || plte.length > 768 || plte.length % 3 !== 0) {
+    throw pngError("PLTE length must be a non-zero multiple of 3 (max 768 bytes)");
   }
   const n = plte.length / 3;
   const colors: Array<{ r: number; g: number; b: number; a: number }> = [];

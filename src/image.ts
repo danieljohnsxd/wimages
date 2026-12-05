@@ -233,6 +233,7 @@ type ShrinkContext = {
   readonly preferJpeg?: boolean;
 };
 
+/** Sniff the image container format from its magic bytes without decoding, or `null` if unknown. */
 export function sniffImageFormat(bytes: Uint8Array): ImageFormat | null {
   if (startsWith(bytes, PNG_SIGNATURE)) {
     return "png";
@@ -487,14 +488,6 @@ export function optimizeImage(bytes: Uint8Array, options?: OptimizeOptions): Opt
   };
 }
 
-/**
- * Resize (never upscale) and re-encode so the long side is at most `maxSide`
- * and the payload is at most `maxBytes`. Output bytes are always freshly produced.
- * An already-fitting image of the same output format takes the lossless path
- * (`lossless: true` means pixels are identical). JPEG quality walks
- * `JPEG_QUALITY_LADDER` once per resolution; the long side then drops ×0.8 down
- * to `SHRINK_MIN_SIDE`. Animations drop colors, then frames, then resolution.
- */
 function parseShrinkResizeSpec(options: ShrinkOptions | undefined): ShrinkResizeSpec {
   const hasMax = options?.maxSide !== undefined;
   const hasW = options?.width !== undefined;
@@ -612,6 +605,13 @@ function scaleCropRect(
   return { x, y, width: w, height: h };
 }
 
+/**
+ * Resize (never upscale) and re-encode an uploaded image so it fits `maxSide`
+ * (or `width`/`height` with `fit: "contain" | "cover"`) and `maxBytes`.
+ * Output bytes are always freshly produced, upright (EXIF orientation applied),
+ * with private EXIF/XMP stripped and ICC profile kept by default. An already-fitting
+ * image of the same output format takes the lossless path (`lossless: true`).
+ */
 export function shrinkImage(bytes: Uint8Array, options?: ShrinkOptions): ShrinkResult {
   validateDecodeLimits("shrinkImage", options);
   validateKeepMetadata("shrinkImage", options?.keepMetadata);
@@ -1501,6 +1501,12 @@ function encodeResizedAnimationToBudget(
 
     const next = nextDownscaleSide(first);
     if (next === undefined) {
+      if (frames.length > 2) {
+        const dropped = dropEveryOther(frames, delays);
+        frames = dropped.frames;
+        delays = dropped.delays;
+        continue;
+      }
       throw cannotFit(first, ctx.maxBytes);
     }
     frames = resizeFramesWithOptions(frames, { maxSide: next }, ctx.maxPixels);

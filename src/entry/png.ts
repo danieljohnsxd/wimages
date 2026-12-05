@@ -3,7 +3,7 @@ export { createPixelBuffer, type PixelBuffer } from "../pixels.ts";
 export { DEFAULT_MAX_PIXELS, type DecodeLimits } from "../limits.ts";
 export { decodePng, type PngDecodeOptions } from "../png/decode.ts";
 export { encodePng, type PngEncodeOptions } from "../png/encode.ts";
-export type { PngColorKind } from "../png/color.ts";
+export type { ColorAnalysis, PngColorKind } from "../png/color.ts";
 export { quantizeToPalette } from "../png/quantize.ts";
 export { withExifOrientation, exifOrientation, type ImageMetadata } from "../metadata.ts";
 export { readPngMetadata as readImageMetadata } from "../png/metadata.ts";

@@ -38,7 +38,7 @@ export { DEFAULT_MAX_PIXELS, type DecodeLimits } from "./limits.ts";
 // Codecs
 export { decodePng, type PngDecodeOptions } from "./png/decode.ts";
 export { encodePng, type PngEncodeOptions } from "./png/encode.ts";
-export type { PngColorKind } from "./png/color.ts";
+export type { ColorAnalysis, PngColorKind } from "./png/color.ts";
 export { quantizeToPalette } from "./png/quantize.ts";
 export {
   decodeApng,

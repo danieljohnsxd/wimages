@@ -66,6 +66,9 @@ export function buildDecodeTable(bits: Uint8Array, vals: Uint8Array): HuffmanDec
     const n = bits[i] ?? 0;
     const len = i + 1;
     if (n > 0) {
+      if (code + n > 1 << len) {
+        throw jpegError("invalid DHT");
+      }
       minCode[i] = code;
       valPtr[i] = vi;
       for (let j = 0; j < n; j++) {

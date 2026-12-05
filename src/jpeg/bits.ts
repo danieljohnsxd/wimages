@@ -163,8 +163,16 @@ export class BitReader {
         this.index = start;
         return this.bitCount;
       }
-      const n = data[this.index]!;
+      let n = data[this.index]!;
       this.index += 1;
+      while (n === 0xff && this.index < len) {
+        n = data[this.index]!;
+        this.index += 1;
+      }
+      if (n === 0xff) {
+        this.index = start;
+        return this.bitCount;
+      }
       if (n === 0x00) {
         this.acc = (this.acc << 8) | 0xff;
         this.bitCount += 8;

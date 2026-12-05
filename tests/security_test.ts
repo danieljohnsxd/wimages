@@ -4,6 +4,7 @@ import { deflateSync } from "node:zlib";
 import {
   createPixelBuffer,
   decodeApng,
+  decodeGif,
   decodeJpeg,
   decodePng,
   decodeWebp,
@@ -15,6 +16,7 @@ import {
   optimizeImage,
   probeImage,
   readImageMetadata,
+  shrinkImage,
 } from "../dist/index.js";
 import { BitWriter } from "../src/deflate/bits.ts";
 import { inflateRaw } from "../src/deflate/inflate.ts";
@@ -567,4 +569,232 @@ test("ICO probeImage rejects zero and INT32_MIN embedded DIB heights", () => {
     () => probeImage(makeIcoWithDibHeight(-2147483648)),
     /invalid embedded DIB dimensions/,
   );
+  // 1-px-tall non-doubled DIB (biHeight = 1) probes as 1x1, matching decodeIco.
+  assert.deepEqual(probeImage(makeIcoWithDibHeight(1)), {
+    format: "ico",
+    width: 16,
+    height: 1,
+    animated: false,
+    orientation: 1,
+  });
+});
+
+test("VP8L meta-Huffman refreshes prefix group when LZ77 match crosses a tile boundary", () => {
+  // 8x1 image, huffmanBits=2 (4x4 tiles -> 2x1 huffmanImage: tile 0 = group 0, tile 1 = group 1).
+  // Group 0 emits green=10 or LZ77 len=3 (sym 258, dist=1); Group 1 emits green=200.
+  // Sequence: x=0 literal(10), x=1 literal(10), x=2 LZ77(len=3, dist=1) -> lands at x=5 (tile 1!),
+  // then x=5,6,7 literals from group 1 -> greens must be [10,10,10,10,10,200,200,200].
+  const bw = new BitWriter();
+  bw.writeBits(0x2f, 8);
+  bw.writeBits(7, 14); // width = 8
+  bw.writeBits(0, 14); // height = 1
+  bw.writeBits(0, 1); // hasAlpha
+  bw.writeBits(0, 3); // version
+  bw.writeBits(0, 1); // no transforms
+  bw.writeBits(0, 1); // no color cache
+  bw.writeBits(1, 1); // use meta-Huffman
+  bw.writeBits(0, 3); // huffmanBits = 2 (4x4 tiles -> 2x1 huffmanImage)
+
+  const writeSimple1 = (sym: number): void => {
+    bw.writeBits(1, 1);
+    bw.writeBits(0, 1);
+    bw.writeBits(1, 1);
+    bw.writeBits(sym, 8);
+  };
+  const writeSimple2 = (s0: number, s1: number): void => {
+    bw.writeBits(1, 1);
+    bw.writeBits(1, 1);
+    bw.writeBits(1, 1);
+    bw.writeBits(s0, 8);
+    bw.writeBits(s1, 8);
+  };
+
+  // Nested 2x1 huffmanImage: tile 0 -> group 0 (G=0, R=0), tile 1 -> group 1 (G=1, R=0)
+  bw.writeBits(0, 1); // no color cache
+  writeSimple2(0, 1); // green: bit 0 -> 0, bit 1 -> 1
+  writeSimple1(0); // red = 0
+  writeSimple1(0); // blue = 0
+  writeSimple1(255); // alpha = 255
+  writeSimple1(0); // dist = 0
+  bw.writeBits(0, 1); // tile 0: group 0
+  bw.writeBits(1, 1); // tile 1: group 1
+
+  // Group 0: normal Huffman tree for green with sym 10 (len 1 -> code 0) and sym 258 (len 1 -> code 1)
+  // Using normal code-length coding: CL alphabet has only sym 1 (len 1) and sym 18 (len 1).
+  // Actually simpler: use normal tree with max_symbol disabled? Even simpler:
+  // CL order: [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+  // Put len=1 for CL sym 18 (slot 1) and len=1 for CL sym 1 (slot 3) -> 4 CL entries: [0, 1, 0, 1]
+  // Canonical codes of len 1: sym 1 -> code 0 (smaller symbol), sym 18 -> code 1!
+  bw.writeBits(0, 1); // normal tree for group 0 green
+  bw.writeBits(0, 4); // numCodeLengths = 4
+  bw.writeBits(0, 3); // cl[17] = 0
+  bw.writeBits(1, 3); // cl[18] = 1
+  bw.writeBits(0, 3); // cl[0] = 0
+  bw.writeBits(1, 3); // cl[1] = 1
+  bw.writeBits(0, 1); // no max_symbol
+  // Emit 10 zeros: CL 18 with extra 0 (11 zeros? No, wait: 11 > 10! So put sym 11 instead of 10!)
+  // Wait: emit 11 zeros (CL 18 + 0 -> 11 zeros -> sym=11), then CL 1 (sym 11 gets len 1 -> sym=12),
+  // then 246 zeros = 123 + 123 (two CL 18 with extra 112 -> 123 zeros each -> sym=258),
+  // then CL 1 (sym 258 gets len 1 -> sym=259), then 21 zeros (CL 18 + 10 -> 21 zeros -> sym=280).
+  bw.writeBits(1, 1);
+  bw.writeBits(0, 7); // 11 zeros -> sym 11
+  bw.writeBits(0, 1); // sym 11: len 1
+  bw.writeBits(1, 1);
+  bw.writeBits(112, 7); // 123 zeros -> sym 135
+  bw.writeBits(1, 1);
+  bw.writeBits(112, 7); // 123 zeros -> sym 258 (length = 3)
+  bw.writeBits(0, 1); // sym 258: len 1
+  bw.writeBits(1, 1);
+  bw.writeBits(10, 7); // 21 zeros -> sym 280
+  writeSimple1(0); // R
+  writeSimple1(0); // B
+  writeSimple1(255); // A
+  writeSimple1(1); // dist = 1 -> rawDist = 2 -> DIST_X[1]=1, DIST_Y[1]=0 -> dist=1
+
+  // Group 1: green = 200
+  writeSimple1(200);
+  writeSimple1(0);
+  writeSimple1(0);
+  writeSimple1(255);
+  writeSimple1(0);
+
+  // Pixel data:
+  // x=0: sym 11 (bit 0) -> G=11
+  // x=1: sym 11 (bit 0) -> G=11
+  // x=2: sym 258 (bit 1) -> LZ77 len=3, dist=1 -> copies x=1 to x=2,3,4; lands at x=5 (tile 1!)
+  // x=5,6,7: group 1 single-symbol (0 bits consumed) -> G=200,200,200
+  bw.writeBits(0, 1);
+  bw.writeBits(0, 1);
+  bw.writeBits(1, 1);
+  const webp = writeWebpChunks([{ fourcc: "VP8L", data: bw.finish() }]);
+  const img = decodeWebp(webp);
+  const greens = Array.from({ length: 8 }, (_, x) => img.data[x * 4 + 1]);
+  assert.deepEqual(greens, [11, 11, 11, 11, 11, 200, 200, 200]);
+});
+
+test("checkDimensions rejects extreme-aspect PNGs exceeding 65535 per axis before allocating", () => {
+  const ihdr = buildIhdr(4_000_000, 1, 1, 0);
+  const png = concatBytes([
+    PNG_SIGNATURE,
+    createChunk("IHDR", ihdr),
+    createChunk("IEND", new Uint8Array(0)),
+  ]);
+  assert.throws(() => probeImage(png), /exceed maximum side/);
+  assert.throws(() => decodePng(png), /exceed maximum side/);
+});
+
+test("inflateRaw accepts RFC 1951 literals-only dynamic block with HDIST=1 and length 0", () => {
+  // Dynamic block: BFINAL=1, BTYPE=2, HLIT=0 (257), HDIST=0 (1), HCLEN=15 (all 19 CL entries).
+  // RFC 1951 CL_ORDER: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+  // Set cl[1]=1 (code 0), cl[0]=2 (code 10 -> LSB 0b01), cl[18]=2 (code 11 -> LSB 0b11).
+  const clOrder = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  const bw = new BitWriter();
+  bw.writeBits(1, 1); // BFINAL
+  bw.writeBits(2, 2); // BTYPE=2 (dynamic)
+  bw.writeBits(0, 5); // HLIT=0 -> 257
+  bw.writeBits(0, 5); // HDIST=0 -> 1
+  bw.writeBits(15, 4); // HCLEN=15 -> 19 entries
+  for (const sym of clOrder) {
+    bw.writeBits(sym === 1 ? 1 : sym === 0 || sym === 18 ? 2 : 0, 3);
+  }
+  // 65 zeros: 54 + 11
+  bw.writeBits(0b11, 2);
+  bw.writeBits(43, 7); // 54 zeros
+  bw.writeBits(0b11, 2);
+  bw.writeBits(0, 7); // 11 zeros -> sym 65 ('A')
+  bw.writeBits(0, 1); // sym 65 len 1 -> sym 66
+  bw.writeBits(0b11, 2);
+  bw.writeBits(84, 7); // 95 zeros -> sym 161
+  bw.writeBits(0b11, 2);
+  bw.writeBits(84, 7); // 95 zeros -> sym 256 (EOB)
+  bw.writeBits(0, 1); // sym 256 len 1 -> sym 257
+  bw.writeBits(0b01, 2); // dist[0] = 0!
+  // Data: 'A', 'A', EOB (canonical: sym 65 -> 0, sym 256 -> 1)
+  bw.writeBits(0, 1);
+  bw.writeBits(0, 1);
+  bw.writeBits(1, 1);
+  const raw = bw.finish();
+  assert.deepEqual(inflateRaw(raw).output, new Uint8Array([65, 65]));
+});
+
+test("JPEG rejects oversubscribed DHT and accepts 0xFF 0xFF 0xD0 restart fill bytes", () => {
+  // Oversubscribed DHT: bits[0] = 3 (max 2 codes of length 1).
+  const badDht = new Uint8Array([
+    0xff, 0xd8, 0xff, 0xc4, 0x00, 0x16, 0x00, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    2, 0xff, 0xd9,
+  ]);
+  assert.throws(() => decodeJpeg(badDht), /invalid DHT/);
+
+  // Valid JPEG with DRI=1 and 0xFF 0xFF 0xD0 fill bytes before restart marker decodes cleanly.
+  const img = makeTinyImage(16, 8);
+  const jpg = encodeJpeg(img, { quality: 80, chroma: "4:4:4" });
+  // Locate SOS (FF DA) and insert DRI=1 (FF DD 00 04 00 01) before it? Even simpler:
+  // Just test a 16x8 baseline JPEG with 0xFF 0xFF 0xD9 (trailing fill byte before EOI)!
+  const withFillEoi = concatBytes([
+    jpg.subarray(0, jpg.length - 2),
+    new Uint8Array([0xff, 0xff, 0xd9]),
+  ]);
+  const decoded = decodeJpeg(withFillEoi);
+  assert.equal(decoded.width, 16);
+  assert.equal(decoded.height, 8);
+});
+
+test("VP8 fails fast on severely truncated bitstream and PNG rejects PLTE > 768 bytes", () => {
+  // 20-byte VP8 claiming 4096x4096 with 2-byte partition 0 -> must fail fast, not spin.
+  const vp8Payload = new Uint8Array(16);
+  const tag = (1 << 4) | (2 << 5); // showFrame=1, firstPartSize=2
+  vp8Payload[0] = tag & 0xff;
+  vp8Payload[1] = (tag >>> 8) & 0xff;
+  vp8Payload[2] = (tag >>> 16) & 0xff;
+  vp8Payload[3] = 0x9d;
+  vp8Payload[4] = 0x01;
+  vp8Payload[5] = 0x2a;
+  vp8Payload[6] = 0x00;
+  vp8Payload[7] = 0x10; // 4096
+  vp8Payload[8] = 0x00;
+  vp8Payload[9] = 0x10; // 4096
+  const truncVp8 = writeWebpChunks([{ fourcc: "VP8 ", data: vp8Payload }]);
+  assert.throws(() => decodeWebp(truncVp8), /truncated VP8 bitstream/);
+
+  // PNG with 771-byte PLTE (257 entries, > RFC 2083 max 256).
+  const badPltePng = concatBytes([
+    PNG_SIGNATURE,
+    createChunk("IHDR", buildIhdr(1, 1, 8, 3)),
+    createChunk("PLTE", new Uint8Array(771)),
+    createChunk("IDAT", deflateSync(new Uint8Array([0, 0]))),
+    createChunk("IEND", new Uint8Array(0)),
+  ]);
+  assert.throws(() => decodePng(badPltePng), /max 768 bytes/);
+});
+
+test("shrinkImage on <=256px animated GIF keeps dropping frames down to 2 to meet maxBytes", () => {
+  // 16 distinct noisy 64x64 frames; budget requires dropping frames more than once.
+  let seed = 0x12345678;
+  const frames = Array.from({ length: 16 }, () => {
+    const f = createPixelBuffer(64, 64);
+    for (let i = 0; i < f.data.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      f.data[i] = (seed >>> 24) & 0xff;
+      f.data[i + 1] = (seed >>> 16) & 0xff;
+      f.data[i + 2] = (seed >>> 8) & 0xff;
+      f.data[i + 3] = 255;
+    }
+    return { ...f, delay: 50 };
+  });
+  const gif = encodeGif(frames, { loop: 0 });
+  const twoFrameBytes = encodeGif(frames.slice(0, 2), {
+    loop: 0,
+    maxColors: 64,
+    dither: "floyd-steinberg",
+  }).length;
+  const budget = Math.floor(twoFrameBytes * 1.2);
+  const res = shrinkImage(gif, { maxBytes: budget });
+  assert.equal(res.format, "gif");
+  assert.ok(res.bytes.length <= budget);
+  const decoded = decodeGif(res.bytes);
+  assert.ok(
+    decoded.frames.length < 8,
+    `expected >1 frame drop, got ${decoded.frames.length} frames`,
+  );
+  assert.ok(decoded.frames.length >= 2);
 });

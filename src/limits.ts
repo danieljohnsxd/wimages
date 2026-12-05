@@ -19,6 +19,13 @@ export type DecodeLimits = {
   readonly maxPixels?: number;
 };
 
+/**
+ * Hard per-axis dimension cap (matches JPEG/GIF 16-bit header ceilings) so
+ * extreme-aspect files like `50_000_000 × 1` cannot bypass `maxPixels` to
+ * allocate gigabytes of row or Lanczos weight buffers.
+ */
+const MAX_DIMENSION = 65_535;
+
 export function checkDimensions(
   format: string,
   width: number,
@@ -28,6 +35,11 @@ export function checkDimensions(
 ): void {
   if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
     throw new Error(`${format}: invalid dimensions ${width}x${height}`);
+  }
+  if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
+    throw new Error(
+      `${format}: dimensions ${width}x${height} exceed maximum side (${MAX_DIMENSION})`,
+    );
   }
   if (!Number.isFinite(maxPixels) || maxPixels <= 0) {
     throw new Error(`${format}: maxPixels must be a positive number`);

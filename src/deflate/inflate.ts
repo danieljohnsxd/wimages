@@ -192,7 +192,7 @@ type HuffDec = {
   readonly lengths: Uint8Array;
 };
 
-function makeDecoder(codeLengths: Uint8Array): HuffDec {
+function makeDecoder(codeLengths: Uint8Array, allowEmpty = false): HuffDec {
   let max = 0;
   for (let i = 0; i < codeLengths.length; i++) {
     const len = codeLengths[i] ?? 0;
@@ -201,6 +201,9 @@ function makeDecoder(codeLengths: Uint8Array): HuffDec {
     }
   }
   if (max === 0) {
+    if (allowEmpty) {
+      return { max: 0, symbols: new Int16Array(0), lengths: EMPTY };
+    }
     throw new Error("empty Huffman table");
   }
   // Reject oversubscribed trees (Kraft sum > 1) before building the lookup table.
@@ -327,7 +330,8 @@ function readDynamic(r: ChunkBitReader): { readonly lit: HuffDec; readonly dist:
   const all = readCodeLengths(r, cl, hlit + hdist);
   return {
     lit: makeDecoder(all.subarray(0, hlit)),
-    dist: makeDecoder(all.subarray(hlit)),
+    // RFC 1951 §3.2.7 allows a literals-only dynamic block with HDIST=1 and a single 0-length code.
+    dist: makeDecoder(all.subarray(hlit), true),
   };
 }
 

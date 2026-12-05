@@ -43,6 +43,7 @@ class BoolDecoder {
   private range = 255;
   private value = 0;
   private bitCount = 0;
+  private overrunBytes = 0;
 
   constructor(data: Uint8Array, start: number, end: number) {
     this.data = data;
@@ -72,6 +73,11 @@ class BoolDecoder {
         this.bitCount = 0;
         if (this.pos < this.end) {
           this.value |= this.data[this.pos++] ?? 0;
+        } else {
+          this.overrunBytes += 1;
+          if (this.overrunBytes > 8) {
+            throw webpError("truncated VP8 bitstream");
+          }
         }
       }
     }

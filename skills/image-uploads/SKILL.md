@@ -18,7 +18,7 @@ description: Shrink, optimize, or pick the format for user-uploaded images (JPEG
 import { shrinkImage, optimizeImage } from "wimages";
 
 // Untrusted upload → ≤ 2048 px, ≤ 1 MiB, upright, EXIF/GPS gone, ICC kept, animation kept.
-// Streams baseline JPEG & sequential PNG directly into the resized buffer (21 MP fits in 64–128 MB isolates).
+// Streams baseline/progressive JPEG, sequential PNG, lossy VP8 WebP, and BMP into the resized buffer (21 MP fits in 64–128 MB isolates).
 const out = shrinkImage(bytes, { maxSide: 2048, maxBytes: 1 << 20 });
 // out.bytes, out.format ("jpeg" | "png" | "gif" | "webp"), out.width, out.height, out.animated
 

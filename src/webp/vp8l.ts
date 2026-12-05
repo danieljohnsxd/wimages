@@ -671,6 +671,12 @@ function decodeVp8lImageData(
           x -= curWidth;
           y += 1;
         }
+        if (pos < totalPixels) {
+          const gIdx =
+            ((huffmanImage[(y >>> huffmanBits) * huffmanWidth + (x >>> huffmanBits)] ?? 0) >>> 8) &
+            0xffff;
+          curGroup = groups[gIdx] ?? singleGroup;
+        }
       }
     } else {
       if (colorCache === undefined) {
