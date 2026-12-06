@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   createPixelBuffer,
+  decodeAnimatedWebp,
   decodeApng,
   decodeGif,
   decodeImage,
@@ -365,7 +366,8 @@ test("full input-format matrix: sniff, probe, decode, and 7x4 shrinkImage transc
       assert.equal(res.width, 16, `${inp.name} -> ${outFmt} width`);
       assert.equal(res.height, 16, `${inp.name} -> ${outFmt} height`);
       assert.equal(sniffImageFormat(res.bytes), outFmt, `${inp.name} -> ${outFmt} sniff`);
-      const expectAnim = inp.animated && (outFmt === "gif" || outFmt === "png");
+      const expectAnim =
+        inp.animated && (outFmt === "gif" || outFmt === "png" || outFmt === "webp");
       assert.equal(res.animated, expectAnim, `${inp.name} -> ${outFmt} animated`);
 
       const round = decodeImage(res.bytes);
@@ -374,8 +376,14 @@ test("full input-format matrix: sniff, probe, decode, and 7x4 shrinkImage transc
       if (expectAnim) {
         if (outFmt === "gif") {
           assert.equal(decodeGif(res.bytes).frames.length, 2, `${inp.name} -> gif frames`);
-        } else {
+        } else if (outFmt === "png") {
           assert.equal(decodeApng(res.bytes).frames.length, 2, `${inp.name} -> apng frames`);
+        } else {
+          assert.equal(
+            decodeAnimatedWebp(res.bytes).frames.length,
+            2,
+            `${inp.name} -> webp frames`,
+          );
         }
       }
     }

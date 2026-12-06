@@ -13,6 +13,7 @@ export {
   readImageMetadata,
   shrinkImage,
   sniffImageFormat,
+  transformImage,
   type ImageFormat,
   type ImageProbe,
   type OptimizeOptions,
@@ -20,6 +21,12 @@ export {
   type ShrinkFormat,
   type ShrinkOptions,
   type ShrinkResult,
+  type TransformFit,
+  type TransformFlip,
+  type TransformFormat,
+  type TransformOptions,
+  type TransformResult,
+  type TransformRotate,
 } from "./image.ts";
 export {
   fitSize,
@@ -55,10 +62,17 @@ export { decodeGif, type GifDecodeResult } from "./gif/decode.ts";
 export { encodeGif, type GifEncodeOptions, type GifFrame } from "./gif/encode.ts";
 export { optimizeGif, type GifOptimizeResult } from "./gif/optimize.ts";
 export {
+  decodeAnimatedWebp,
   decodeWebp,
+  encodeAnimatedWebp,
   encodeWebp,
+  isAnimatedWebp,
+  type WebpAnimEncodeOptions,
   type WebpDecodeOptions,
+  type WebpDecodeResult,
   type WebpEncodeOptions,
+  type WebpFrame,
+  type WebpQuality,
 } from "./webp/index.ts";
 export { decodeBmp } from "./bmp/decode.ts";
 export { decodeIco, type IcoDecodeResult } from "./ico/decode.ts";

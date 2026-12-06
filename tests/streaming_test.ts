@@ -275,7 +275,7 @@ test("decodeJpeg scaled decode applies EXIF orientation and rejects invalid scal
 
   assert.throws(
     () => decodeJpeg(jpg, { scale: untyped("1/3") }),
-    /JPEG: scale must be "1\/1", "1\/2", "1\/4", or "1\/8"/,
+    /JPEG: scale must be "1\/1", "3\/4", "5\/8", "1\/2", "3\/8", "1\/4", or "1\/8"/,
   );
 });
 

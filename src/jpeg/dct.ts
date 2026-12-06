@@ -32,6 +32,58 @@ const K2_1 =
     Math.cos((5 * Math.PI) / 16) +
     Math.cos((7 * Math.PI) / 16));
 
+/**
+ * Exact discrete area-average IDCT weight for output bin `k` of `N` and
+ * frequency `u` (1 <= u < N), matching exact area-averaging of the 8-point IDCT.
+ */
+function areaCos(n: number, k: number, u: number): number {
+  const a = (8 * k) / n;
+  const b = (8 * (k + 1)) / n;
+  let sum = 0;
+  for (let x = 0; x < 8; x++) {
+    const lo = a > x ? a : x;
+    const hi = b < x + 1 ? b : x + 1;
+    if (hi > lo) {
+      sum += (hi - lo) * Math.cos(((2 * x + 1) * u * Math.PI) / 16);
+    }
+  }
+  return (0.5 * sum) / (b - a);
+}
+
+// 3-point (3/8) IDCT constants (k = 0 symmetric with k = 2; k = 1 has odd terms = 0)
+const K3_0_1 = areaCos(3, 0, 1);
+const K3_0_2 = areaCos(3, 0, 2);
+const K3_1_2 = areaCos(3, 1, 2);
+
+// 5-point (5/8) IDCT constants (k=0↔4, k=1↔3, k=2 center)
+const K5_0_1 = areaCos(5, 0, 1);
+const K5_0_2 = areaCos(5, 0, 2);
+const K5_0_3 = areaCos(5, 0, 3);
+const K5_0_4 = areaCos(5, 0, 4);
+const K5_1_1 = areaCos(5, 1, 1);
+const K5_1_2 = areaCos(5, 1, 2);
+const K5_1_3 = areaCos(5, 1, 3);
+const K5_1_4 = areaCos(5, 1, 4);
+const K5_2_2 = areaCos(5, 2, 2);
+const K5_2_4 = areaCos(5, 2, 4);
+
+// 6-point (3/4) IDCT constants (k=0↔5, k=1↔4, k=2↔3)
+const K6_0_1 = areaCos(6, 0, 1);
+const K6_0_2 = areaCos(6, 0, 2);
+const K6_0_3 = areaCos(6, 0, 3);
+const K6_0_4 = areaCos(6, 0, 4);
+const K6_0_5 = areaCos(6, 0, 5);
+const K6_1_1 = areaCos(6, 1, 1);
+const K6_1_2 = areaCos(6, 1, 2);
+const K6_1_3 = areaCos(6, 1, 3);
+const K6_1_4 = areaCos(6, 1, 4);
+const K6_1_5 = areaCos(6, 1, 5);
+const K6_2_1 = areaCos(6, 2, 1);
+const K6_2_2 = areaCos(6, 2, 2);
+const K6_2_3 = areaCos(6, 2, 3);
+const K6_2_4 = areaCos(6, 2, 4);
+const K6_2_5 = areaCos(6, 2, 5);
+
 const TMP = new Float64Array(64);
 
 /** In-place forward DCT. `block` is 64 level-shifted samples. */
@@ -300,4 +352,166 @@ export function idct2(block: Float64Array): void {
   const c1b = K2_1 * t11;
   block[1] = c1a + c1b;
   block[3] = c1a - c1b;
+}
+
+/** In-place 3×3 (3/8 scale) inverse DCT (`block[0..8]`, stride 3). */
+export function idct3(block: Float64Array): void {
+  for (let row = 0; row < 9; row += 3) {
+    const f0 = block[row] ?? 0;
+    const f1 = block[row + 1] ?? 0;
+    const f2 = block[row + 2] ?? 0;
+    if (f1 === 0 && f2 === 0) {
+      const dc = C4 * f0;
+      TMP[row] = dc;
+      TMP[row + 1] = dc;
+      TMP[row + 2] = dc;
+      continue;
+    }
+    const c0 = C4 * f0;
+    const e0 = c0 + K3_0_2 * f2;
+    const o0 = K3_0_1 * f1;
+    TMP[row] = e0 + o0;
+    TMP[row + 1] = c0 + K3_1_2 * f2;
+    TMP[row + 2] = e0 - o0;
+  }
+  for (let col = 0; col < 3; col++) {
+    const f0 = TMP[col] ?? 0;
+    const f1 = TMP[col + 3] ?? 0;
+    const f2 = TMP[col + 6] ?? 0;
+    if (f1 === 0 && f2 === 0) {
+      const dc = C4 * f0;
+      block[col] = dc;
+      block[col + 3] = dc;
+      block[col + 6] = dc;
+      continue;
+    }
+    const c0 = C4 * f0;
+    const e0 = c0 + K3_0_2 * f2;
+    const o0 = K3_0_1 * f1;
+    block[col] = e0 + o0;
+    block[col + 3] = c0 + K3_1_2 * f2;
+    block[col + 6] = e0 - o0;
+  }
+}
+
+/** In-place 5×5 (5/8 scale) inverse DCT (`block[0..24]`, stride 5). */
+export function idct5(block: Float64Array): void {
+  for (let row = 0; row < 25; row += 5) {
+    const f0 = block[row] ?? 0;
+    const f1 = block[row + 1] ?? 0;
+    const f2 = block[row + 2] ?? 0;
+    const f3 = block[row + 3] ?? 0;
+    const f4 = block[row + 4] ?? 0;
+    if (f1 === 0 && f2 === 0 && f3 === 0 && f4 === 0) {
+      const dc = C4 * f0;
+      TMP[row] = dc;
+      TMP[row + 1] = dc;
+      TMP[row + 2] = dc;
+      TMP[row + 3] = dc;
+      TMP[row + 4] = dc;
+      continue;
+    }
+    const c0 = C4 * f0;
+    const e0 = c0 + K5_0_2 * f2 + K5_0_4 * f4;
+    const e1 = c0 + K5_1_2 * f2 + K5_1_4 * f4;
+    const o0 = K5_0_1 * f1 + K5_0_3 * f3;
+    const o1 = K5_1_1 * f1 + K5_1_3 * f3;
+    TMP[row] = e0 + o0;
+    TMP[row + 4] = e0 - o0;
+    TMP[row + 1] = e1 + o1;
+    TMP[row + 3] = e1 - o1;
+    TMP[row + 2] = c0 + K5_2_2 * f2 + K5_2_4 * f4;
+  }
+  for (let col = 0; col < 5; col++) {
+    const f0 = TMP[col] ?? 0;
+    const f1 = TMP[col + 5] ?? 0;
+    const f2 = TMP[col + 10] ?? 0;
+    const f3 = TMP[col + 15] ?? 0;
+    const f4 = TMP[col + 20] ?? 0;
+    if (f1 === 0 && f2 === 0 && f3 === 0 && f4 === 0) {
+      const dc = C4 * f0;
+      block[col] = dc;
+      block[col + 5] = dc;
+      block[col + 10] = dc;
+      block[col + 15] = dc;
+      block[col + 20] = dc;
+      continue;
+    }
+    const c0 = C4 * f0;
+    const e0 = c0 + K5_0_2 * f2 + K5_0_4 * f4;
+    const e1 = c0 + K5_1_2 * f2 + K5_1_4 * f4;
+    const o0 = K5_0_1 * f1 + K5_0_3 * f3;
+    const o1 = K5_1_1 * f1 + K5_1_3 * f3;
+    block[col] = e0 + o0;
+    block[col + 20] = e0 - o0;
+    block[col + 5] = e1 + o1;
+    block[col + 15] = e1 - o1;
+    block[col + 10] = c0 + K5_2_2 * f2 + K5_2_4 * f4;
+  }
+}
+
+/** In-place 6×6 (3/4 scale) inverse DCT (`block[0..35]`, stride 6). */
+export function idct6(block: Float64Array): void {
+  for (let row = 0; row < 36; row += 6) {
+    const f0 = block[row] ?? 0;
+    const f1 = block[row + 1] ?? 0;
+    const f2 = block[row + 2] ?? 0;
+    const f3 = block[row + 3] ?? 0;
+    const f4 = block[row + 4] ?? 0;
+    const f5 = block[row + 5] ?? 0;
+    if (f1 === 0 && f2 === 0 && f3 === 0 && f4 === 0 && f5 === 0) {
+      const dc = C4 * f0;
+      TMP[row] = dc;
+      TMP[row + 1] = dc;
+      TMP[row + 2] = dc;
+      TMP[row + 3] = dc;
+      TMP[row + 4] = dc;
+      TMP[row + 5] = dc;
+      continue;
+    }
+    const c0 = C4 * f0;
+    const e0 = c0 + K6_0_2 * f2 + K6_0_4 * f4;
+    const e1 = c0 + K6_1_2 * f2 + K6_1_4 * f4;
+    const e2 = c0 + K6_2_2 * f2 + K6_2_4 * f4;
+    const o0 = K6_0_1 * f1 + K6_0_3 * f3 + K6_0_5 * f5;
+    const o1 = K6_1_1 * f1 + K6_1_3 * f3 + K6_1_5 * f5;
+    const o2 = K6_2_1 * f1 + K6_2_3 * f3 + K6_2_5 * f5;
+    TMP[row] = e0 + o0;
+    TMP[row + 5] = e0 - o0;
+    TMP[row + 1] = e1 + o1;
+    TMP[row + 4] = e1 - o1;
+    TMP[row + 2] = e2 + o2;
+    TMP[row + 3] = e2 - o2;
+  }
+  for (let col = 0; col < 6; col++) {
+    const f0 = TMP[col] ?? 0;
+    const f1 = TMP[col + 6] ?? 0;
+    const f2 = TMP[col + 12] ?? 0;
+    const f3 = TMP[col + 18] ?? 0;
+    const f4 = TMP[col + 24] ?? 0;
+    const f5 = TMP[col + 30] ?? 0;
+    if (f1 === 0 && f2 === 0 && f3 === 0 && f4 === 0 && f5 === 0) {
+      const dc = C4 * f0;
+      block[col] = dc;
+      block[col + 6] = dc;
+      block[col + 12] = dc;
+      block[col + 18] = dc;
+      block[col + 24] = dc;
+      block[col + 30] = dc;
+      continue;
+    }
+    const c0 = C4 * f0;
+    const e0 = c0 + K6_0_2 * f2 + K6_0_4 * f4;
+    const e1 = c0 + K6_1_2 * f2 + K6_1_4 * f4;
+    const e2 = c0 + K6_2_2 * f2 + K6_2_4 * f4;
+    const o0 = K6_0_1 * f1 + K6_0_3 * f3 + K6_0_5 * f5;
+    const o1 = K6_1_1 * f1 + K6_1_3 * f3 + K6_1_5 * f5;
+    const o2 = K6_2_1 * f1 + K6_2_3 * f3 + K6_2_5 * f5;
+    block[col] = e0 + o0;
+    block[col + 30] = e0 - o0;
+    block[col + 6] = e1 + o1;
+    block[col + 24] = e1 - o1;
+    block[col + 12] = e2 + o2;
+    block[col + 18] = e2 - o2;
+  }
 }

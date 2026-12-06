@@ -985,7 +985,7 @@ export function decodeVp8ToRows(
       Math.trunc(((AC_QLOOKUP[clamp(q + y2AcDelta, 0, 127)] ?? 4) * 155) / 100),
     );
     segUvDc[s] = Math.min(132, DC_QLOOKUP[clamp(q + uvDcDelta, 0, 127)] ?? 4);
-    segUvAc[s] = Math.max(8, AC_QLOOKUP[clamp(q + uvAcDelta, 0, 127)] ?? 4);
+    segUvAc[s] = AC_QLOOKUP[clamp(q + uvAcDelta, 0, 127)] ?? 4;
 
     const lf = segEnabled
       ? clamp(segAbsDelta ? (segLoop[s] ?? 0) : filterLevel + (segLoop[s] ?? 0), 0, 63)

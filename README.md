@@ -1,6 +1,6 @@
 # wimages
 
-Pure TypeScript image codecs and a photo-upload shrinker. PNG, APNG, JPEG, GIF, and WebP (lossy VP8 + lossless VP8L decode, lossless VP8L encode; plus BMP and ICO decode); ES2022 ESM; typed arrays in and out. No Rust, no WASM, no canvas, no `node:*` — the same build runs in Node 22+, Deno, Bun, Cloudflare Workers, Convex actions, Web Workers, and evergreen browsers.
+Pure TypeScript image codecs and a photo-upload shrinker / Cloudflare-style image transformer. PNG, APNG, JPEG, GIF, and WebP (lossy VP8 + ALPH, lossless VP8L, and animated WebP decode & encode; plus BMP and ICO decode); ES2022 ESM; typed arrays in and out. No Rust, no WASM, no canvas, no `node:*` — the same build runs in Node 22+, Deno, Bun, Cloudflare Workers, Convex actions, Web Workers, and evergreen browsers.
 
 ```bash
 pnpm add wimages
@@ -24,7 +24,7 @@ That one call is the product: an upload that comes out the other side looking th
 - **Use it** where native image libraries are unavailable or unwelcome: Cloudflare Workers (Paid — Free tier's 10 ms CPU cap is too small for multi-megapixel images), Convex V8 actions, Deno Deploy, Web Workers, or a server that should not ship libvips. It is the upload path — `shrinkImage` before storing, `optimizeImage` for lossless archiving.
 - **Why not WASM (`@jsquash/*`, Photon, etc.)?** Zero async WASM init or `.wasm` asset-bundling friction across Vite/Next/Workers/Convex, smaller footprint (**70.6 KB gzip total**; **18–19 KB gzip** per codec subpath), and **no non-shrinking `WebAssembly.Memory` high-water mark** (WASM linear memory grows and never returns to the host — painful in 64 MB Convex / 128 MB Workers isolates).
 - **Use `sharp`/libvips instead** when you run on a normal server and process many images per second: native is 5–10× faster and has more formats. In a browser, a `<canvas>` re-encode is faster for a one-off resize, but it drops animation and metadata choices and gives you no byte budget.
-- **Not for** lossy WebP / AVIF / HEIC output, animated WebP decode, thumbnail sprites, or ICC color-space conversion. Decoding AVIF / HEIC / TIFF (or animated WebP) throws a named error.
+- **Not for** AVIF / HEIC output, thumbnail sprites, or ICC color-space conversion. Decoding AVIF / HEIC / TIFF throws a named error.
 - **Bytes that are not images** (JSON, logs, archives): use the sibling packages — [`wgzip`](https://www.npmjs.com/package/wgzip) for gzip/deflate everywhere, [`wzstd`](https://www.npmjs.com/package/wzstd) for zstd. Already-compressed images do not get smaller under either.
 
 An agent skill ships in the package: [`skills/image-uploads/SKILL.md`](https://github.com/danieljohnsxd/wimages/blob/main/skills/image-uploads/SKILL.md).
@@ -102,6 +102,25 @@ Identical pixels, smaller file. PNG and lossless WebP (`VP8L`) are re-encoded wi
 | `maxPixels`        | 50 MP        | Decode guard, frames included                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 Output bytes are always freshly produced — never your original — so the result is safe to store and contains exactly the metadata you asked for. If the image already fits, it takes the lossless path (`lossless: true`, pixels identical); otherwise it is resized / re-quantized (`lossless: false`).
+
+### `transformImage(bytes, options?)` → `{ bytes, format, width, height, animated, lossless }` — convert & transform
+
+Cloudflare-style format conversion and geometry on the same streaming pipeline, without `shrinkImage`'s mandatory 2048 px / 1 MiB defaults:
+
+```ts
+import { transformImage } from "wimages";
+
+const { bytes, format } = transformImage(uploadBytes, {
+  width: 800,
+  height: 600,
+  fit: "cover", // "contain" | "cover" | "pad"
+  accept: request.headers.get("accept") ?? undefined, // negotiates "webp" when supported
+  rotate: 90, // 0 | 90 | 180 | 270 (composed with EXIF in O(1))
+  anim: true, // false = first frame only (GIF / APNG / Animated WebP)
+});
+```
+
+Supports `format` (`"auto" | "keep" | "webp" | "jpeg" | "png" | "gif"`), `accept`, `maxSide`, `width` and/or `height` (single-dimension proportional scaling), `fit` (`"contain" | "cover" | "pad"`), `gravity`, `crop`, `rotate` (`0 | 90 | 180 | 270`), `flip` (`"h" | "v"`), `upscale`, `background`, `quality` (`"small" | "balanced" | "high" | 1..100` for JPEG & lossy WebP), `anim`, optional `maxBytes`, `keepMetadata`, and `maxPixels`. Under `format: "webp"`, photos emit lossy `VP8 ` (+ lossless `ALPH` when transparent), graphics/UI emit lossless `VP8L`, and animations emit Animated WebP.
 
 ### Codecs
 

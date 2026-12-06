@@ -1,16 +1,18 @@
-# WebP ledger — asymmetric decode + lossless encode
+# WebP ledger — lossy VP8, lossless VP8L, and animated WebP
 
-Decisions for `src/webp/*` (`wimages/webp`). Date of this snapshot: 2026-12-04.
+Decisions for `src/webp/*` (`wimages/webp`). Date of this snapshot: 2026-12-06.
 
-## The asymmetric sweet spot
+## The Pareto sweet spot
 
-WebP is two unrelated codecs sharing a RIFF container: **VP8** (lossy intra-frame DCT + 10-mode 4×4 prediction + adaptive deblocking loop filter, RFC 6386) and **VP8L** (lossless spatial/color transforms + 2D LZ77 + 5-tree canonical Huffman + color cache, RFC 9649).
+WebP is two unrelated codecs sharing a RIFF container: **VP8** (lossy intra-frame DCT + intra prediction + adaptive deblocking loop filter, RFC 6386) and **VP8L** (lossless spatial/color transforms + 2D LZ77 + 5-tree canonical Huffman + color cache, RFC 9649), plus an optional `ANIM`/`ANMF` animation wrapper.
 
-In pure TypeScript, the value/complexity Pareto is strongly asymmetric:
+In pure TypeScript, the value/complexity Pareto covers the full still + animated surface without chasing `cwebp -m 6` RDO bloat:
 
-- **Decode both `VP8 ` (+ `ALPH`) and `VP8L`.** Users upload `.webp` files constantly — downloaded from the web, exported by Figma/Photoshop, or saved by browsers — without knowing or caring whether the file inside is lossy or lossless. Rejecting `.webp` uploads breaks real upload flows. A complete RFC 6386 intra-frame VP8 decoder (including `9:3:3:1` fancy 4:2:0 triangle chroma upsampling matching Chrome / `dwebp` default and 2-macroblock-row streaming) + RFC 9649 VP8L decoder (which also decodes `VP8L`-compressed `ALPH` chunks and converts ARGB → RGBA in place with zero duplicate allocation) + RIFF/VP8X/EXIF/ICCP/XMP container parser lands in **~16.2 KB gzipped** (`wimages/webp` total closure **18.7 KB gzipped**, matching `wimages/jpeg` at 18.1 KB and smaller than `wimages/png` at 19.5 KB).
-- **Encode lossless `VP8L` only (one tuned sweet spot, no `effort` knob).** VP8L reuses the exact LSB-first `BitWriter`, `reverseBits`, `canonicalCodes`, and `codeLengthsFromFreq` already shipped in `src/deflate/`. Palette images pack 1/2/4/8-bit indices (beating PNG by 20–45% on UI/icons/alpha graphics); truecolor uses Subtract-Green + 16×16 adaptive spatial Predictor + lazy LZ77 (`maxChain = 16`).
-- **No lossy VP8 encoder.** Matching `cwebp`'s rate-distortion mode search (`B_PRED` vs 16×16, segmentation, perceptual trellis quantization, loop-filter strength search) would add another 50–80 KB of fragile pure-JS code and still run 5–10× slower than JPEG while barely beating JPEG q80 on uploads. JPEG already handles lossy photographic output cleanly.
+- **Decode `VP8 ` (+ `ALPH`), `VP8L`, and Animated WebP (`ANIM`/`ANMF`).** Complete RFC 6386 intra-frame VP8 decoder (including `9:3:3:1` fancy 4:2:0 triangle chroma upsampling matching Chrome / `dwebp` default and 2-macroblock-row streaming), RFC 9649 VP8L decoder (in-place ARGB→RGBA conversion), and single-canvas streaming `ANMF` animation compositing (`decodeWebpContainerToFrames`).
+- **Encode lossless `VP8L` (default) and Pareto lossy `VP8 ` (+ lossless `ALPH`).**
+  - Lossless `VP8L` (when `quality` is omitted) reuses `src/deflate/`'s `BitWriter`, `reverseBits`, `canonicalCodes`, and `codeLengthsFromFreq`; palette images pack 1/2/4/8-bit indices, truecolor uses Subtract-Green + 16×16 adaptive Predictor + lazy LZ77.
+  - Lossy `VP8 ` (`src/webp/vp8_encode.ts`, when `quality` is `"small" | "balanced" | "high"` or `1..100`) uses 16×16 intra prediction (`DC_PRED`, `V_PRED`, `H_PRED`, `TM_PRED`) picked by SAD (joint U+V SAD for chroma), 4×4 integer DCT + Y2 WHT, closed-loop macroblock reconstruction in a single-row streaming YUV workspace (~64 KB at 4K), deadzone quantization, static RFC 6386 token probabilities, and a VP8L-compressed lossless `ALPH` chunk whenever alpha is present. Skipping 4×4 `B_PRED` mode search, segmentation, and trellis RDO keeps the lossy encoder to **~1.5 KB gzipped** while matching `dwebp` to ≤ 1 LSB across q50–q100.
+- **Encode Animated WebP (`ANIM`/`ANMF`, `src/webp/anim.ts`).** Merges consecutive duplicate frames (summing delays), computes minimal even-aligned dirty rectangles (`x &= ~1`, `y &= ~1`), and encodes each sub-frame as `VP8L` (default) or `VP8 `+`ALPH` (when `quality` is set). The entire `wimages/webp` closure is **~22.6 KB gzipped**.
 
 ## Input vs output on `shrinkImage` and `optimizeImage`
 
@@ -20,12 +22,12 @@ Because callers cannot tell whether a `.webp` upload is lossy `VP8 ` or lossless
   - Opaque lossy `VP8 ` → **JPEG** (same rule as JPEG inputs; never inflates a lossy photo into lossless PNG or VP8L even on small thumbnails with flat DCT blocks).
   - Lossy `VP8 ` + `ALPH` → **PNG** when any pixel has alpha < 255.
   - Lossless `VP8L` → same `prefersPng` heuristic as PNG (graphics/alpha → PNG, photos → JPEG).
-- **`shrinkImage(..., { format: "webp" })`:** explicitly encodes lossless `VP8L` (full color → 256-color median-cut palette → ×0.8 downscale with `skipHopelessSides`, sharing the same lossless path as PNG).
-- **`shrinkImage(..., { format: "keep" })` on WebP:** when the image already fits without resize/crop, lossy `VP8 ` passes its bitstream through untouched (metadata stripped unless `keepMetadata: true`), and lossless `VP8L` re-encodes; if resizing is needed, encodes `VP8L`.
+- **`shrinkImage` / `transformImage` with `{ format: "webp" }`:** smartly chooses **lossy `VP8 ` (+ lossless `ALPH`)** for photographic content and **lossless `VP8L`** for graphics/UI/≤256 colors (falling back to lossy `VP8 ` if a tight `maxBytes` budget requires it), and emits **Animated WebP** for animated inputs (GIF, APNG, Animated WebP) unless `anim: false`.
+- **`shrinkImage(..., { format: "keep" })` on WebP:** when the image already fits without resize/crop, lossy `VP8 ` passes its bitstream through untouched (metadata stripped unless `keepMetadata: true`), and lossless `VP8L` re-encodes; if resizing is needed, lossy inputs re-encode as lossy `VP8 ` and graphics re-encode as `VP8L`.
 - **`optimizeImage` on WebP:**
-  - Lossless `VP8L`: re-encodes and keeps the smaller of rewrite and in-place metadata-stripped original.
-  - Lossy `VP8 `: never inflates into `VP8L`; strips private `EXIF`/`XMP ` in place while keeping `ICCP` and a one-tag orientation `EXIF` (idempotent: `changed: false` when already clean).
-- **Animated WebP (`VP8X` anim flag / `ANIM` / `ANMF`):** `probeImage` reports `{ format: "webp", width, height, animated: true, orientation }` from headers alone; `decodeWebp` / `decodeImage` / `optimizeImage` / `shrinkImage` throw `"WebP: animated WebP is not supported"` (same policy as `dwebp`).
+  - Lossless `VP8L` (still or animated): re-encodes and keeps the smaller of rewrite and in-place metadata-stripped original.
+  - Lossy `VP8 ` (still or animated): never inflates into `VP8L`; strips private `EXIF`/`XMP ` in place while keeping `ICCP` and a one-tag orientation `EXIF` (idempotent: `changed: false` when already clean).
+- **Animated WebP (`VP8X` anim flag / `ANIM` / `ANMF`):** first-class across `probeImage`, `decodeWebp` / `decodeImage` (frame 1), `decodeAnimatedWebp`, `encodeAnimatedWebp`, `optimizeImage`, `shrinkImage`, and `transformImage` (streamed through one reusable canvas via `decodeWebpContainerToFrames`). Frameless `VP8X + ANIM` stubs without `ANMF` chunks throw `"WebP: missing ANMF frames"`.
 
 ## Streaming decode & memory
 

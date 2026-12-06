@@ -70,6 +70,73 @@ function copyPixel(src: Uint8Array, so: number, dst: Uint8Array, d: number): voi
   dst[d + 3] = src[so + 3] ?? 255;
 }
 
+/**
+ * Compose an EXIF orientation (1–8) with an explicit clockwise rotation
+ * (`0 | 90 | 180 | 270`) and optional flip (`"h" | "v"`) applied in upright
+ * display space, returning a single equivalent EXIF orientation (1–8).
+ */
+export function composeOrientation(
+  exifOrient: number,
+  rotate: 0 | 90 | 180 | 270 = 0,
+  flip?: "h" | "v",
+): number {
+  // Represent each D4 element by how it maps centered coordinates (1, 2).
+  let u = 1;
+  let v = 2;
+  switch (exifOrient) {
+    case 2:
+      u = -1;
+      v = 2;
+      break;
+    case 3:
+      u = -1;
+      v = -2;
+      break;
+    case 4:
+      u = 1;
+      v = -2;
+      break;
+    case 5:
+      u = 2;
+      v = 1;
+      break;
+    case 6:
+      u = -2;
+      v = 1;
+      break;
+    case 7:
+      u = -2;
+      v = -1;
+      break;
+    case 8:
+      u = 2;
+      v = -1;
+      break;
+    default:
+      break;
+  }
+  // Apply clockwise rotation in upright display space: (u, v) -> (-v, u) per 90° CW
+  const steps = (rotate / 90) & 3;
+  for (let i = 0; i < steps; i++) {
+    const nextU = -v;
+    v = u;
+    u = nextU;
+  }
+  if (flip === "h") {
+    u = -u;
+  } else if (flip === "v") {
+    v = -v;
+  }
+  if (u === 1 && v === 2) return 1;
+  if (u === -1 && v === 2) return 2;
+  if (u === -1 && v === -2) return 3;
+  if (u === 1 && v === -2) return 4;
+  if (u === 2 && v === 1) return 5;
+  if (u === -2 && v === 1) return 6;
+  if (u === -2 && v === -1) return 7;
+  return 8;
+}
+
 /** Map EXIF orientation 1–8 onto packed RGBA. Swaps width/height for 5–8. */
 export function applyOrientation(image: PixelBuffer, orientation: number): PixelBuffer {
   if (orientation === 1) {

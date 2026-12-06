@@ -364,7 +364,7 @@ test("shrinkImage routes lossy WebP photo -> JPEG, alpha WebP -> PNG, and suppor
   assert.equal(decodeWebp(fromGif.bytes).width, 32);
 });
 
-test("animated WebP probes cleanly and rejects decode/optimize/shrink with clear errors", () => {
+test("frameless animated WebP header probes cleanly and rejects missing ANMF frames", () => {
   const anim = makeAnimatedWebpHeader(100, 80);
   assert.deepEqual(probeImage(anim), {
     format: "webp",
@@ -373,10 +373,9 @@ test("animated WebP probes cleanly and rejects decode/optimize/shrink with clear
     animated: true,
     orientation: 1,
   });
-  assert.throws(() => decodeWebp(anim), /animated WebP is not supported/);
-  assert.throws(() => decodeImage(anim), /animated WebP is not supported/);
-  assert.throws(() => optimizeImage(anim), /animated WebP is not supported/);
-  assert.throws(() => shrinkImage(anim), /animated WebP is not supported/);
+  assert.throws(() => decodeWebp(anim), /missing ANMF frames/);
+  assert.throws(() => decodeImage(anim), /missing ANMF frames/);
+  assert.throws(() => shrinkImage(anim), /missing ANMF frames/);
 });
 
 test("WebP enforces maxPixels, validates options, and rejects malformed inputs", () => {

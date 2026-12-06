@@ -93,3 +93,14 @@ Now:
 - `shrinkImage` on animated GIF and APNG streams composited frames one at a time through a single reusable full-size canvas (`decodeGifFrames` / `decodeApngChunksToFrames`), immediately resizing/cropping each frame before decoding the next.
 
 Measured isolated peak extra RSS (`pnpm bench:mem` at 5600×3750): baseline JPEG → 2048: +244.7 MB → **+25.3 MB** (**441 ms**); baseline JPEG → 192×192 cover: **+7.2 MB** (**80 ms**); progressive JPEG → 2048: +277.4 MB → **+44.2 MB** (**717 ms**, compact 16-coeff + 8 B bitmask storage); progressive JPEG → 192 px: **+8.6 MB** (**68 ms**); sequential PNG → 2048: +276.4 MB → **+38.5 MB** (**1.27 s**); 40×640×480 GIF → 256: **+37.5 MB** (**405 ms**).
+
+## `transformImage` — Cloudflare-style delivery & conversion verb (2026-12)
+
+While `shrinkImage` is opinionated for upload capping (`maxSide: 2048`, `maxBytes: 1 MiB`), callers converting arbitrary uploads to WebP or building edge image-delivery endpoints want general format conversion + geometry without an arbitrary 1 MiB ceiling.
+
+`transformImage(bytes, options)` shares the exact same streaming hub-and-spoke pipeline (`runImagePipeline`) as `shrinkImage` — zero format-to-format chaining (still inputs stream rows; GIF/APNG/Animated WebP stream frames one canvas at a time) — and adds the Pareto Cloudflare primitives:
+
+- **Smart WebP output (`format: "webp"` or `accept` header negotiation):** routes photos to lossy `VP8 ` (+ lossless `ALPH` when transparent), graphics/UI to lossless `VP8L`, and animations to Animated WebP.
+- **Geometry:** optional single `width` or `height` (proportional scaling), explicit pre-resize `crop`, `fit: "contain" | "cover" | "pad"` (with `background` letterboxing/JPEG flattening), `upscale`, and `rotate: 0 | 90 | 180 | 270` + `flip: "h" | "v"` composed in O(1) with EXIF orientation via the $D_4$ dihedral group (`composeOrientation`).
+- **Animation control:** `anim: false` stops decoding after frame 1 on GIF, APNG, and Animated WebP.
+- **Optional budget:** `maxBytes` is opt-in; when omitted, `transformImage` encodes once at `quality` without walking a downscale ladder.

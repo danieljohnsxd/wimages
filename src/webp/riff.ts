@@ -6,6 +6,28 @@ export type WebpChunk = {
   readonly data: Uint8Array;
 };
 
+export type WebpAnimHeader = {
+  /** Background color `[R, G, B, A]` decoded from ANIM's BGRA field. */
+  readonly background: readonly [number, number, number, number];
+  /** Loop count (`0` = infinite). */
+  readonly loop: number;
+};
+
+export type WebpAnmfFrame = {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly duration: number;
+  /** `0` = keep canvas, `1` = dispose frame rect to background. */
+  readonly dispose: number;
+  /** `0` = alpha-blend over canvas, `1` = overwrite (no blend). */
+  readonly blend: number;
+  readonly vp8: Uint8Array | undefined;
+  readonly vp8l: Uint8Array | undefined;
+  readonly alph: Uint8Array | undefined;
+};
+
 export type WebpContainer = {
   readonly width: number;
   readonly height: number;
@@ -15,6 +37,8 @@ export type WebpContainer = {
   readonly vp8: Uint8Array | undefined;
   readonly vp8l: Uint8Array | undefined;
   readonly alph: Uint8Array | undefined;
+  readonly anim: WebpAnimHeader | undefined;
+  readonly frames: readonly WebpAnmfFrame[];
   readonly icc: Uint8Array | undefined;
   readonly exif: Uint8Array | undefined;
   readonly xmp: Uint8Array | undefined;
@@ -131,6 +155,8 @@ export function parseWebpContainer(bytes: Uint8Array, maxPixels?: number): WebpC
   let vp8: Uint8Array | undefined;
   let vp8l: Uint8Array | undefined;
   let alph: Uint8Array | undefined;
+  let anim: WebpAnimHeader | undefined;
+  const frames: WebpAnmfFrame[] = [];
   let icc: Uint8Array | undefined;
   let exif: Uint8Array | undefined;
   let xmp: Uint8Array | undefined;
@@ -210,8 +236,63 @@ export function parseWebpContainer(bytes: Uint8Array, maxPixels?: number): WebpC
     } else if (fourcc === "ALPH" && alph === undefined) {
       hasAlpha = true;
       alph = payload;
-    } else if (fourcc === "ANIM" || fourcc === "ANMF") {
+    } else if (fourcc === "ANIM" && anim === undefined) {
+      if (payload.length < 6) {
+        throw webpError("truncated ANIM chunk");
+      }
       animated = true;
+      anim = {
+        background: [payload[2] ?? 0, payload[1] ?? 0, payload[0] ?? 0, payload[3] ?? 0],
+        loop: u16(payload, 4),
+      };
+    } else if (fourcc === "ANMF") {
+      if (payload.length < 16) {
+        throw webpError("truncated ANMF chunk");
+      }
+      animated = true;
+      const fx = u24(payload, 0) * 2;
+      const fy = u24(payload, 3) * 2;
+      const fw = u24(payload, 6) + 1;
+      const fh = u24(payload, 9) + 1;
+      const duration = u24(payload, 12);
+      const flags = payload[15] ?? 0;
+      const dispose = flags & 0x01;
+      const blend = (flags >>> 1) & 0x01;
+      let fVp8: Uint8Array | undefined;
+      let fVp8l: Uint8Array | undefined;
+      let fAlph: Uint8Array | undefined;
+      let subPos = 16;
+      while (subPos + 8 <= payload.length) {
+        const subFourcc = readFourcc(payload, subPos);
+        const subSize = u32(payload, subPos + 4);
+        const subStart = subPos + 8;
+        const subEnd = subStart + subSize;
+        if (subEnd > payload.length) {
+          throw webpError(`truncated ANMF ${subFourcc} sub-chunk`);
+        }
+        const subData = payload.subarray(subStart, subEnd);
+        subPos = subEnd + (subSize & 1);
+        if (subFourcc === "VP8 " && fVp8 === undefined) {
+          fVp8 = subData;
+        } else if (subFourcc === "VP8L" && fVp8l === undefined) {
+          fVp8l = subData;
+        } else if (subFourcc === "ALPH" && fAlph === undefined) {
+          fAlph = subData;
+          hasAlpha = true;
+        }
+      }
+      frames.push({
+        x: fx,
+        y: fy,
+        width: fw,
+        height: fh,
+        duration,
+        dispose,
+        blend,
+        vp8: fVp8,
+        vp8l: fVp8l,
+        alph: fAlph,
+      });
     } else if (fourcc === "ICCP" && icc === undefined) {
       icc = payload;
     } else if (fourcc === "EXIF" && exif === undefined) {
@@ -228,12 +309,16 @@ export function parseWebpContainer(bytes: Uint8Array, maxPixels?: number): WebpC
   return {
     width,
     height,
-    animated,
+    animated:
+      animated &&
+      (frames.length > 1 || (frames.length === 0 && vp8 === undefined && vp8l === undefined)),
     hasAlpha,
     orientation,
     vp8,
     vp8l,
     alph,
+    anim,
+    frames,
     icc,
     exif,
     xmp,
@@ -342,33 +427,62 @@ export function stripWebpMetadata(
   maxPixels?: number,
 ): Uint8Array {
   const c = parseWebpContainer(bytes, maxPixels);
-  if (c.animated) {
-    throw webpError("animated WebP is not supported");
-  }
   const hasIcc = c.icc !== undefined && c.icc.length > 0;
   const hasExif = orientationExif !== undefined && orientationExif.length > 0;
-  const needVp8x = hasIcc || hasExif || c.alph !== undefined;
   const chunks: WebpChunk[] = [];
-  if (needVp8x) {
+  if (c.animated) {
     chunks.push({
       fourcc: "VP8X",
       data: buildVp8x(c.width, c.height, {
         icc: hasIcc,
         alpha: c.hasAlpha,
         exif: hasExif,
+        animated: true,
       }),
     });
-  }
-  if (c.icc !== undefined && c.icc.length > 0) {
-    chunks.push({ fourcc: "ICCP", data: c.icc });
-  }
-  if (c.alph !== undefined) {
-    chunks.push({ fourcc: "ALPH", data: c.alph });
-  }
-  if (c.vp8l !== undefined) {
-    chunks.push({ fourcc: "VP8L", data: c.vp8l });
-  } else if (c.vp8 !== undefined) {
-    chunks.push({ fourcc: "VP8 ", data: c.vp8 });
+    if (c.icc !== undefined && c.icc.length > 0) {
+      chunks.push({ fourcc: "ICCP", data: c.icc });
+    }
+    // Preserve ANIM and ANMF chunks verbatim in original order
+    const riffSize = u32(bytes, 4);
+    const end = Math.min(bytes.length, 8 + riffSize);
+    let pos = 12;
+    while (pos + 8 <= end) {
+      const fourcc = readFourcc(bytes, pos);
+      const size = u32(bytes, pos + 4);
+      const dataStart = pos + 8;
+      const dataEnd = dataStart + size;
+      if (dataEnd > end) {
+        break;
+      }
+      if (fourcc === "ANIM" || fourcc === "ANMF") {
+        chunks.push({ fourcc, data: bytes.subarray(dataStart, dataEnd) });
+      }
+      pos = dataEnd + (size & 1);
+    }
+  } else {
+    const needVp8x = hasIcc || hasExif || c.alph !== undefined;
+    if (needVp8x) {
+      chunks.push({
+        fourcc: "VP8X",
+        data: buildVp8x(c.width, c.height, {
+          icc: hasIcc,
+          alpha: c.hasAlpha,
+          exif: hasExif,
+        }),
+      });
+    }
+    if (c.icc !== undefined && c.icc.length > 0) {
+      chunks.push({ fourcc: "ICCP", data: c.icc });
+    }
+    if (c.alph !== undefined) {
+      chunks.push({ fourcc: "ALPH", data: c.alph });
+    }
+    if (c.vp8l !== undefined) {
+      chunks.push({ fourcc: "VP8L", data: c.vp8l });
+    } else if (c.vp8 !== undefined) {
+      chunks.push({ fourcc: "VP8 ", data: c.vp8 });
+    }
   }
   if (orientationExif !== undefined && orientationExif.length > 0) {
     chunks.push({ fourcc: "EXIF", data: orientationExif });
