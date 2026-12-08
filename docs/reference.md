@@ -24,7 +24,7 @@ The full option tables, limits, memory and throughput numbers. The README has th
 | Lossless graphic / icon / alpha (explicit)    | WebP (`format: "webp"`)         | Lossless VP8L; 15–45% smaller than PNG on palette UI, icons, and transparent graphics                              |
 | Archive, "make it smaller but change nothing" | `optimizeImage` (same format)   | Pixel-identical; JPEG is rewritten at the coefficient level, never re-quantized                                    |
 
-Still `.webp` uploads (both lossy `VP8 ` with optional `ALPH` and lossless `VP8L`) decode seamlessly: under `format: "auto"`, opaque lossy WebP photos go to JPEG (never inflated to lossless) and transparent/graphic WebPs go to PNG, or pass `format: "webp"` to emit lossless `VP8L`. Lossy WebP, AVIF, and HEIC are not output formats here; iPhone HEIC photos arrive as JPEG when the file input accepts `image/jpeg`.
+Still `.webp` uploads (both lossy `VP8 ` with optional `ALPH` and lossless `VP8L`) decode seamlessly: under `format: "auto"`, opaque lossy WebP photos go to JPEG (never inflated to lossless) and transparent/graphic WebPs go to PNG, or pass `format: "webp"` to emit lossless `VP8L`. `shrinkImage` never emits lossy WebP; `transformImage` (and `encodeWebp` with `quality`) does. AVIF and HEIC are not output formats; iPhone HEIC photos arrive as JPEG when the file input accepts `image/jpeg`.
 
 ## Design choices
 
@@ -126,7 +126,7 @@ Supports `format` (`"auto" | "keep" | "webp" | "jpeg" | "png" | "gif"`), `accept
 | `readImageMetadata(bytes, { maxPixels? })`                                          | `{ exif?, icc?, xmp? }` raw payloads from PNG / JPEG / WebP; `exifOrientation(exif)` and `withExifOrientation(exif, n)` read and rewrite the orientation tag                                                                                                                                                                    |
 | `fitSize(w, h, maxSide)`, `createPixelBuffer(w, h)`, `DEFAULT_MAX_PIXELS`           | The size math `resize` uses, a zeroed RGBA buffer, and the default decode budget (50,331,648)                                                                                                                                                                                                                                   |
 
-Not supported, thrown immediately with a message that names the variant: arithmetic-coded, lossless (SOF3), hierarchical, and 12-bit JPEG; animated WebP; AVIF, HEIC, TIFF (iOS converts HEIC to JPEG at a file input that accepts `image/jpeg`).
+Not supported, thrown immediately with a message that names the variant: arithmetic-coded, lossless (SOF3), hierarchical, and 12-bit JPEG; AVIF, HEIC, TIFF (iOS converts HEIC to JPEG at a file input that accepts `image/jpeg`).
 
 ## Subpath imports
 
