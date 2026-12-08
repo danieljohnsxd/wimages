@@ -1,6 +1,6 @@
 {
   "name": "wimages",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pure TypeScript PNG, APNG, JPEG, GIF, and WebP codecs (plus BMP/ICO decode) and lossless optimize / lossy shrink for uploads. ES2022 ESM, no WASM, no native deps: Node, Deno, Bun, Cloudflare Workers, browsers.",
   "keywords": [
     "apng",

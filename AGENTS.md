@@ -74,7 +74,7 @@ pnpm bench:check    # perf + 21 MP memory regression guards
 
 ## Releasing
 
-Bump `version`, commit, then `git tag vX.Y.Z && git push --follow-tags`. `.github/workflows/release.yml` checks the tag matches `package.json`, runs check + test, and `pnpm publish`es through npm trusted publishing (OIDC, provenance attached automatically; no npm token exists). Never publish from a laptop after 0.1.0.
+Bump `version`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z` (push the tag by name: `--follow-tags` skips lightweight tags). `.github/workflows/release.yml` checks the tag matches `package.json`, runs check + test, and `pnpm publish`es through npm trusted publishing (OIDC, provenance attached automatically; no npm token exists). Never publish from a laptop after 0.1.0.
 
 ## Cloud environments & hill-climbing
 
