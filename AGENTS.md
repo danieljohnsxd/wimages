@@ -72,6 +72,12 @@ pnpm bench:mem:check # enforce 21 MP / 12 MP peak memory ceilings
 pnpm bench:check    # perf + 21 MP memory regression guards
 ```
 
+## CI
+
+- Every `uses:` in `.github/workflows` is pinned to a full commit SHA with the version in a trailing comment. Never replace a SHA with a tag.
+- `.github/dependabot.yml` opens one grouped PR a week for action updates, only for releases at least 7 days old. Check the diff before merging; CI's zizmor job audits the workflows on that PR.
+- npm dependencies are not under Dependabot. Update them by hand with `pnpm update`; pnpm's one-day release-age cooldown and `trustPolicy: no-downgrade` apply.
+
 ## Releasing
 
 Bump `version`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z` (push the tag by name: `--follow-tags` skips lightweight tags). `.github/workflows/release.yml` checks the tag matches `package.json`, runs check + test, and `pnpm publish`es through npm trusted publishing (OIDC, provenance attached automatically; no npm token exists). Never publish from a laptop after 0.1.0.
