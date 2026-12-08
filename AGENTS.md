@@ -31,7 +31,7 @@ Do not raise `target` for APIs we are not committed to calling.
 
 ## TypeScript
 
-- **TypeScript 7**: `typescript@^7`. Typecheck + type-aware lint run together in **oxlint** (`options.typeAware` + `options.typeCheck`).
+- **TypeScript 7.1** (`typescript@7.1.1-rc` until 7.1 is stable). `pnpm typecheck` runs the native `tsc` (`noEmit`); tsdown uses its declaration API for `.d.ts`. oxlint's type-aware rules run on `oxlint-tsgolint`, which bundles TypeScript 7.0, so `tsc` is the 7.1 gate.
 - **Strict, erasable-syntax only.** Single root `tsconfig.json` (`strict`, `erasableSyntaxOnly`, `verbatimModuleSyntax`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noEmit`). Emit is **tsdown** only.
 - Prefer real types over escapes (`any`, non-null `!`).
 - Never use TSX (the `tsx` runner). Run TypeScript **directly through Node** — `node file.ts`, `node --test 'tests/**/*.ts'`. Type stripping is on by default since Node 22.18; do not add `--experimental-strip-types`. Local scripts need **Node ≥ 24**.
@@ -39,7 +39,7 @@ Do not raise `target` for APIs we are not committed to calling.
 
 ## Runtime / package
 
-- **ES2022 ESM**, `"type": "module"`, `exports` with `import` + `types` only. No CJS, UMD, or dual packages.
+- **ES2022 ESM**, `"type": "module"`. No CJS, UMD, or dual packages. tsdown writes `package.json` `exports` from `entry` (`exports: true`) — add a subpath by adding an entry, never by hand. `.d.ts` files sit next to the JS, so no `types` conditions are needed.
 - Library code: no `process`, `Buffer`, `document`, `window`, `fetch`, filesystem. Enforced by `no-restricted-globals` on `src/**`.
 - `engines.node` is `>=22` for consumers of the emitted ESM; the dev toolchain (tests run `.ts` directly via type stripping) needs Node 24.
 - Workers tracks Chrome V8, so language builtins are not the constraint. Avoid `SharedArrayBuffer` / `Atomics` (no threads on CF). Do not time inner loops with `Date.now()` / `performance.now()` on Workers — the clock freezes during CPU work.
@@ -50,17 +50,18 @@ Do not raise `target` for APIs we are not committed to calling.
 - `dist/` — tsdown emit (gitignored).
 - `tests/` — `node:test` + `node:assert/strict`, import from `../dist/`.
 - `ledger-<format>.md` — codec decisions (why, not how). Update when behavior or scope changes.
-- `README.md` — consumer-facing scope, limits, and throughput numbers. Re-measure (`node scripts/bench.ts`) when a codec hot path changes.
+- `README.md` — short: install, use, defaults, a benchmark summary. `docs/reference.md` holds the full option tables, limits, memory and throughput. Re-measure (`pnpm bench`) when a codec hot path changes and update both.
 - `vendor/` — local-only study copies (jsquash, heic-to, gifsicle-wasm-browser, cross-image, browser-image-compression), git-ignored. Not linted, formatted, or typechecked.
 
 ## Lint / format / build
 
 - **oxlint** + **oxfmt** (not Biome). `.oxlintrc.json` / `.oxfmtrc.json` — `--init` defaults plus type-aware lint, `node:test` floating-promise allowlist, `no-restricted-globals` on `src/**`. Do not pile on house style.
 - oxfmt: spaces, `printWidth` 100, double quotes.
-- **tsdown**: ESM, `target: es2022`, `platform: "neutral"`, minify + `.d.ts`, no sourcemaps (not shipped in the package). Typecheck is oxlint, not a separate `tsc` emit.
+- **tsdown**: ESM, `target: es2022`, `platform: "neutral"`, minify + `.d.ts`, no sourcemaps (not shipped in the package). `tsc` only typechecks (`noEmit`). `publint` checks the packed tarball on every build.
 
 ```bash
-pnpm check          # fmt:check + oxlint (type-aware + TS diagnostics)
+pnpm check          # oxfmt --check + oxlint + tsc (needs a build: tests import dist/)
+pnpm typecheck      # tsc (TypeScript 7.1, noEmit)
 pnpm fmt
 pnpm lint           # type-aware rules + TS diagnostics
 pnpm build          # tsdown → dist/
@@ -70,6 +71,10 @@ pnpm bench:mem      # isolated subprocess peak RSS at 21 MP & 12 MP
 pnpm bench:mem:check # enforce 21 MP / 12 MP peak memory ceilings
 pnpm bench:check    # perf + 21 MP memory regression guards
 ```
+
+## Releasing
+
+Bump `version`, commit, then `git tag vX.Y.Z && git push --follow-tags`. `.github/workflows/release.yml` checks the tag matches `package.json`, runs check + test, and `pnpm publish`es through npm trusted publishing (OIDC, provenance attached automatically; no npm token exists). Never publish from a laptop after 0.1.0.
 
 ## Cloud environments & hill-climbing
 

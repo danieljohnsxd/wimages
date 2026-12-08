@@ -13,13 +13,9 @@
     "allowUnusedLabels": false,
     "isolatedModules": true,
     "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true,
-    "noEmitOnError": true,
     "noEmit": true,
     "target": "ES2022",
     "lib": ["ES2022", "DOM"],
-    "module": "ES2022",
-    "moduleResolution": "bundler",
     "types": ["node"],
     "allowImportingTsExtensions": true
   },

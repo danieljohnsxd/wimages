@@ -1,9 +1,7 @@
 import { defineConfig } from "tsdown";
 
-/**
- * Library build (Rolldown/tsdown — the lib piece of the Vite+ stack).
- * ESM-only ES2022 emit for multi-runtime consumers (Node, Workers, Deno, …).
- */
+// ESM-only ES2022 library for any runtime with typed arrays. Each codec has its
+// own subpath so a single-format import stays small without a bundler.
 export default defineConfig({
   entry: {
     index: "src/index.ts",
@@ -13,14 +11,12 @@ export default defineConfig({
     webp: "src/entry/webp.ts",
     resize: "src/entry/resize.ts",
   },
-  format: ["esm"],
   platform: "neutral",
   target: "es2022",
-  outDir: "dist",
-  clean: true,
-  dts: true,
-  sourcemap: false,
   minify: true,
-  treeshake: true,
-  unbundle: false,
+  dts: true,
+  // Keeps package.json `exports` in step with `entry`.
+  exports: true,
+  // Lint the packed tarball on every build.
+  publint: true,
 });
